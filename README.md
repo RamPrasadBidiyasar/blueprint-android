@@ -11,6 +11,14 @@ with Maven, no AndroidX, works offline.
 Version 1 was a flashcard app. It was replaced because cards test what you know but do not teach it.
 A copy is in `archive/flashcards-v1.tar.gz`.
 
+## Screenshots
+
+| Home | Topic | Lesson | Quick check | Dark |
+| --- | --- | --- | --- | --- |
+| <img src="docs/screenshots/home.webp" width="170" alt="Lessons read, next lesson and syllabus"> | <img src="docs/screenshots/topic.webp" width="170" alt="Lessons of the caching topic"> | <img src="docs/screenshots/lesson.webp" width="170" alt="A lesson with a step-through diagram"> | <img src="docs/screenshots/check.webp" width="170" alt="Questions from lessons already read"> | <img src="docs/screenshots/lesson-dark.webp" width="170" alt="The same lesson in the dark theme"> |
+
+The progress shown is sample data.
+
 ## Folder
 
 ```
