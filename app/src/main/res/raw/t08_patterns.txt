@@ -1,0 +1,80 @@
+@topic Service Patterns
+@about Sagas, outbox, CQRS and where to draw service lines.
+
+ID: saga
+Q: What is a saga and how do the two styles differ?
+A: A saga replaces one distributed transaction with local transactions, each with a **compensating action** that undoes it if a later step fails.
+A: **Choreography:** services react to each other's events, with no central owner. **Orchestration:** a coordinator drives the steps, which is easier to follow and monitor.
+A: Compensations must be idempotent and retried until they succeed. A saga has no isolation, so others can see half-done work.
+
+ID: outbox
+Q: What problem does the transactional outbox solve?
+A: Writing to the DB and publishing an event are two systems; a crash between them loses the event or publishes one for a rolled-back write.
+A: Write the event to an **outbox table** in the same DB transaction, and a relay (polling or change data capture) publishes it.
+A: Delivery is at-least-once, so consumers must be idempotent.
+
+ID: cqrs
+Q: What is CQRS and when is it worth the cost?
+A: Split the **write model** (commands, validated, normalised) from the **read model** (queries, shaped for screens, often denormalised).
+A: Read models are updated from events, so they are eventually consistent.
+A: Worth it when reads and writes have very different shape or scale. Overkill for plain CRUD.
+
+ID: event-sourcing
+Q: What is event sourcing and what are its trade-offs?
+A: Store the sequence of events as the source of truth; current state is derived by replaying them.
+A: Gives a full audit trail and the ability to rebuild new views or fix bugs by replaying.
+A: Costs: schema evolution of old events, replay time (use snapshots), and a steeper learning curve.
+
+ID: two-phase-commit
+Q: Why do many systems avoid two-phase commit (2PC)?
+A: A coordinator asks all participants to prepare, then to commit. If the coordinator fails after prepare, participants stay blocked holding locks.
+A: It adds latency and couples every service's availability to the slowest one.
+A: Sagas with idempotent steps and compensation are the usual alternative across service boundaries.
+
+ID: service-boundaries
+Q: How do you draw service boundaries, and what is a distributed monolith?
+A: Split along business capabilities (bounded contexts), so one team owns one service and its data.
+A: Warning signs of a **distributed monolith:** services deployed together, shared database, chatty synchronous call chains.
+A: Prefer fewer, larger services at first; split when team or scaling pressure is real.
+
+ID: gateway-bff
+Q: What does an API gateway do, and what is a BFF?
+A: The gateway is one entry point handling authentication, rate limiting, routing, TLS and logging, so services do not repeat it.
+A: A **backend for frontend (BFF)** is a gateway tailored to one client (mobile, web), aggregating calls and shaping responses.
+A: Keep business logic out of the gateway or it becomes a bottleneck and a single point of failure.
+
+ID: dual-write
+Q: Why is writing to the DB and then publishing to Kafka (dual write) broken?
+A: There is no atomic transaction across both: a crash between them leaves the DB updated with no event, or an event with a rolled-back write.
+A: Reordering just flips which failure you get.
+A: Fix with the transactional outbox or CDC; consumers stay idempotent.
+
+ID: inbox-idempotent-consumer
+Q: How does a consumer dedupe messages delivered at-least-once?
+A: Store processed message ids in a table (**inbox**) in the same DB transaction as the business change, with a unique constraint.
+A: A duplicate violates the constraint and is skipped.
+A: Or make the operation naturally idempotent (upsert, set-to-value rather than increment).
+
+ID: cdc-vs-polling
+Q: Outbox relay: polling vs change data capture?
+A: **Polling** the outbox table is simple but adds latency and DB load, and needs ordering and cleanup care.
+A: **CDC** (for example Debezium reading the WAL or binlog) is low latency and keeps order per row, but adds an operational component.
+A: Both give at-least-once delivery.
+
+ID: saga-compensation-failure
+Q: What if a saga's compensating step fails?
+A: Compensations must be **idempotent and retried** until they succeed; they cannot be assumed to work first time.
+A: Some steps cannot be undone (an email sent), so order the saga with non-reversible steps last.
+A: Persist saga state so a restart continues, and alert on stuck sagas.
+
+ID: strangler-fig
+Q: How do you migrate a monolith to services without a big-bang rewrite?
+A: **Strangler fig:** put a routing layer in front, move one capability at a time to a new service, and shift traffic gradually.
+A: Keep data in sync during the move (CDC or dual reads) and verify with shadow traffic.
+A: Retire the old code path only after metrics confirm parity.
+
+ID: api-composition
+Q: How do you query data owned by several services without a shared database?
+A: **API composition:** a gateway or BFF calls each service and joins in memory; simple, but latency is the slowest call and failures multiply.
+A: **CQRS read model:** subscribe to events and maintain a denormalised view; fast reads, eventual consistency.
+A: Choose by freshness need and read volume.

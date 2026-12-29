@@ -1,0 +1,267 @@
+@module Traffic Control
+@about Spreading requests, refusing some of them, and staying up when there are too many.
+
+= load-balancing | Load balancers | 6
+~ How a request finds a server, and why gRPC breaks the simple answer.
+cards: lb-algorithms, l4-vs-l7, grpc-lb
+
+? You have ten servers. One gets 60% of the traffic and is melting. The load balancer says that everything is balanced. It is not lying.
+
+A load balancer stands in front of your servers and picks one for each request. **How** it picks matters.
+
+| Method | How it picks | Good when |
+| Round robin | One after another | Requests cost about the same |
+| Least connections | The one with the fewest open | Some requests are slow |
+| Two random choices | Pick two, take the less busy | Many balancers work side by side |
+| Hash of a key | Same user, same server | The server keeps a cache |
+
+"Two random choices" sounds silly, and works very well. It needs almost no shared knowledge and never sends everyone to the same "least busy" server.
+
+## Layer 4 and layer 7
+
+- **L4** sees only addresses and ports. It passes on connections without looking inside. Very fast.
+- **L7** understands HTTP. It can send `/images` to one group and `/api` to another, end TLS, and retry. It does more work for each request.
+
+Many big sites use both: L4 at the front, and a row of L7 proxies behind it.
+
+## The gRPC trap
+
+@flow One connection, all the traffic
+c1 0 0 Client 1
+c2 2 0 Client 2
+lb 1 1 Balancer
+a 0 2 Server A
+b 1 2 Server B
+d 2 2 Server C
+link lb>d
+step c1>lb lb>a | gRPC keeps **one** connection open for hours and sends all requests through it. The L4 balancer picks server A, once.
+step c2>lb lb>b | Client 2 connects and gets server B, for hours.
+step c1>lb lb>a! a! | Client 1 now sends 10,000 requests a second. All go to A. C does nothing. The **connections** are balanced, the requests are not.
+step c1>lb lb>a lb>b lb>d lb+ | **Fix:** an L7 balancer looks inside the connection and spreads each **request**. Or the client knows all the servers and chooses by itself.
+@end
+
+That is the ten-server mystery from the beginning.
+
+> "For gRPC I need L7 or client-side balancing, because L4 only spreads connections and these live for a long time."
+
+Q: Some requests take 10 ms and others 10 seconds. Which method fits best?
++ Least connections :: A server stuck with slow requests has many open ones and gets fewer new ones.
+- Round robin :: It may keep sending new requests to a server that is already stuck.
+- Hash of the user id :: One user with slow requests would fill one server.
+
+Q: You want to send /video to other servers than /api. What do you need?
++ An L7 load balancer :: Only L7 can see the path of the request.
+- An L4 load balancer :: It sees addresses and ports, not paths.
+- Round robin :: That is a way to pick, not a way to see the path.
+
+= health-checks | Is this server healthy? | 5
+~ Liveness, readiness, and the health check that takes everything down.
+cards: health-checks, outlier-ejection
+
+? The database is slow for ten seconds. All 40 app servers fail their health check at the same time. The platform restarts all of them. Now you have a real outage.
+
+There are two different questions, and mixing them up is expensive.
+
+| Check | It asks | If the answer is no |
+| **Liveness** | Is the process stuck? | Restart it |
+| **Readiness** | Can it take traffic now? | Send no traffic, but leave it alone |
+
+A server that is still warming up is alive, but not ready.
+
+@flow A check that looks too far
+lb 1 0 Balancer
+a 0 1 App 1
+b 1 1 App 2
+c 2 1 App 3
+db 1 2 Database [db]
+step lb>a lb>b lb>c | Each app answers "healthy" only if it can reach the database. Sounds careful.
+step a>db! b>db! c>db! db! | The database has a slow moment.
+step a! b! c! | Now **every** app says "I am sick". All are removed or restarted together. Even pages that need no database are gone.
+step lb>a lb>b lb>c a+ b+ c+ | **Better:** liveness checks only the process itself. A database problem is handled with timeouts, not restarts.
+@end
+
+## Healthy on paper
+
+Some servers pass each check but answer slowly or wrongly. A check every 10 seconds on `/health` does not see that.
+
+So the balancer also watches **real traffic**. If one server has many errors in a row, it is taken out for a while. This is **outlier ejection**.
+
+- Set a limit, for example never remove more than 30% of the servers. If all look bad, the problem is somewhere else.
+- Let a new server start slowly. A cold JVM that gets full traffic at once looks sick right away.
+
+! Restarting does not repair a slow database. Before you add something to a liveness check, ask: "Would a restart fix this?"
+
+> "Liveness only checks that the process responds. Readiness may check what the instance needs to warm up. Neither depends on every other service."
+
+Q: The app starts and needs 40 seconds to fill its cache. What should it report meanwhile?
++ Alive, but not ready :: It must not be restarted, and it must not get traffic yet.
+- Not alive :: It would be restarted over and over and never finish.
+- Alive and ready :: Users would hit a cold server.
+
+Q: Liveness fails when the database is down. What will happen in a database outage?
++ All instances are restarted, again and again :: The restart does not help, and you lose even the parts that still worked.
+- Traffic moves to healthy instances :: There are none. All of them depend on the same database.
+- The database restarts :: The check only affects your own app.
+
+= rate-limiting | Rate limiting | 6
+~ The token bucket, the window trick, and what to tell the client.
+cards: token-bucket, sliding-window, rate-limit-headers
+
+? One customer wrote a loop with a bug. It calls your API 5,000 times a second, and everybody else is waiting because of it.
+
+A rate limit says how much each caller may use. It protects you from overload, and protects customers from **each other**.
+
+## The token bucket
+
+@try bucket
+
+Two numbers describe it: the **size** of the bucket (how big a burst may be) and the **refill rate** (the speed in the long run). Real users come in bursts, like opening an app that makes 8 calls at once. That is why this is the favourite.
+
+A **leaky bucket** is different: it lets requests out at a constant speed and does not allow bursts.
+
+## Counting in windows
+
+The other idea: "100 requests a minute", with a counter that starts again every minute.
+
+@cells The trick at the edge of the window
+-- A limit of 100 a minute. The user sends 100 at the end of minute 1, and 100 at the start of minute 2.
+Minute 1: 0 0 0 100!
+Minute 2: 100! 0 0 0
+-- Both minutes are within the limit. But the server got **200 in two seconds**.
+Around the edge: 100! 100!
+-- **Sliding window:** count the last 60 seconds from now. A cheap version mixes the two counters. 25% into minute 2, it counts 75% of minute 1.
+Estimate: 75%~of~100 +~25 =~100^
+@end
+
+| Method | Memory | Exact? |
+| Fixed window | One number | No, double at the edge |
+| Sliding log | Each timestamp | Yes |
+| Sliding counter | Two numbers | Almost |
+| Token bucket | Two numbers | Yes, and it allows bursts |
+
+## Say no nicely
+
+Return **429 Too Many Requests** and `Retry-After: 12`. Also send how many requests are left. A good client can then slow down by itself.
+
+Limit by **what**? By API key or user, not just by IP. A whole office or a mobile network can share one IP.
+
+> "A token bucket for each API key: 100 a second, with bursts up to 200. Over the limit they get a 429 with Retry-After."
+
+Q: The limit is 100 per minute with a fixed window. What is the most that can arrive within a few seconds?
++ 200 :: 100 at the very end of one window and 100 at the start of the next.
+- 100 :: That holds inside one window, not across the edge.
+- There is no limit :: Each window still allows only 100.
+
+Q: Why is a token bucket good for mobile apps?
++ It allows short bursts, such as opening the app :: Saved-up tokens pay for the burst, and the average stays limited.
+- It needs no memory :: It needs two numbers for each user.
+- It makes all requests evenly spaced :: That is the leaky bucket.
+
+= distributed-limits | One limit, fifty servers | 5
+~ Sharing a counter, the race inside it, and what to do when it is down.
+cards: distributed-rate-limit
+
+? The limit is 100 a second for each customer. You have 50 servers, and each counts for itself. How much can a customer really send?
+
+Up to 5,000. Each server sees only its own part. They need a **shared counter**, and Redis is the usual place.
+
+@seq Two servers, one token left
+actor a Server A
+actor r Redis
+actor b Server B
+a>r how many? 99 | The limit is 100. Server A reads 99, so there is room for one more.
+b>r! how many? 99 | Server B reads at the same moment. It also sees 99.
+a>r set 100 | A lets its request pass and writes 100.
+b>r! set 100 | B does the same. Two requests passed, the counter says one. This is a **race**.
+a>r run script | **Fix:** send a small Lua script. Redis checks and counts in **one step**, and nobody can get in between.
+@end
+
+The classic mistake is `INCR` and then `EXPIRE` as two commands. If the server dies between them, the counter never expires, and the customer is blocked forever.
+
+## A trip to Redis for each request?
+
+It costs about half a millisecond, and Redis gets the whole traffic. Ways to make it lighter:
+
+- Each server takes **a batch of tokens**, say 10 at a time, and uses them up locally.
+- Or it counts locally and syncs each second.
+
+Both let a little too much through. For protection that is fine. For billing it is not.
+
+## When Redis is down
+
+| | Fail open | Fail closed |
+| Means | Let everyone in | Refuse everyone |
+| Risk | Overload | You caused your own outage |
+| Use for | Most APIs | Login tries, expensive or paid calls |
+
+Choose before it happens, and say it in the interview without being asked. Most people forget it.
+
+> "Redis with a Lua script, so that check and count are one step. If Redis is down I let traffic through, with a rough local limit as a safety net."
+
+Q: Why put the check and the count into one Lua script?
++ So two servers cannot both use the last token :: Redis runs the script as one step.
+- Because Lua is faster than Redis commands :: Speed is not the reason.
+- To make the counter expire :: You can do that too, but the main reason is the race.
+
+Q: The rate limiter's store is down. What is a common choice for a public read API?
++ Let the requests through, with a simple local limit :: Blocking every customer because the limiter is sick is worse.
+- Refuse all requests :: You turn a small problem into a full outage.
+- Wait until it is back :: All requests would hang.
+
+= overload | Surviving too much traffic | 7
+~ Backpressure, load shedding, and the outage that feeds itself.
+cards: backpressure, load-shedding-priority, adaptive-concurrency, cascading-failure
+
+? The cache restarted at 9:00 and was back at 9:02. At 11:00 the site is still down. The cause is long gone. What keeps it down?
+
+When more comes in than you can handle, only three things can happen: you **slow down** the sender, you **refuse** some work, or you fall over. Doing nothing means number three.
+
+## The queue that hides the problem
+
+A queue without a limit looks kind: nobody is refused. But if you process 100 a second and 120 arrive, after five minutes the line is one minute long. All users have given up by then, and you are still working on their requests. You are 100% busy and help nobody.
+
+So: **short queues with a limit**. When one is full, say no at once.
+
+- **Backpressure:** tell the sender to slow down. A full queue, or a 429.
+- **Load shedding:** refuse work early, with a 503, before it costs you anything.
+
+## What do you drop first?
+
+| Keep | Drop first |
+| Playing the video | Preview pictures |
+| Paying | Recommendations |
+| Health checks | Nightly reports, prefetching |
+
+## The outage that feeds itself
+
+@flow Why it stays down
+t 1 0 Trigger : cache restart
+s 1 1 Slow answers
+r 2 2 Retries
+l 1 3 More load
+q 0 2 Long queues
+step t>s! | The cache is empty, so the database becomes slow.
+step s>r! | Clients time out and **try again**. Now there is more traffic than before.
+step s>q! | Requests wait in line. When their turn comes, the user has already left.
+step r>l! q>l! l>s! | All this makes everything slower, which causes more retries. The circle runs by itself.
+step t+ l>s! s! | The cache is back. It does **not** matter. The circle no longer needs the trigger. This is a **metastable failure**.
+step r+ q+ l>s | To get out, you must break the circle: drop traffic, stop the retries, empty the queues. Then let users back in slowly.
+@end
+
+## A limit that adjusts itself
+
+How many requests at once are too many? It changes every day. An **adaptive limit** finds out: while answers are fast, allow a few more. When they become slow, cut the number quickly. TCP does the same on the internet.
+
+! The overload path runs once a year, at the worst moment. Test it. Send too much traffic on purpose and watch what gets dropped.
+
+> "I keep queues short and shed low-priority traffic first. Serving 80% of users well is better than serving everyone a timeout."
+
+Q: Arrivals are higher than what you can process. What does an unlimited queue do?
++ It makes everyone wait, until all requests time out :: The line only grows. The work is still done, but too late.
+- It solves the problem by storing the work :: Only if the load drops soon. Until then the wait keeps growing.
+- It raises the processing speed :: A queue adds no speed.
+
+Q: The trigger of an outage is fixed, but the system does not recover. What is the best first move?
++ Cut the traffic and the retries, then let it back in slowly :: The circle of load and retries has to be broken.
+- Wait, it will heal by itself :: The circle keeps itself going.
+- Raise all timeouts :: Then requests hold resources even longer.

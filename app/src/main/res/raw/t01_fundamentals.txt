@@ -1,0 +1,74 @@
+@topic Fundamentals
+@about Latency, scale, availability and how to frame a design question.
+
+ID: latency-throughput
+Q: Latency vs throughput: how do they differ, and how do they trade off?
+A: **Latency** is the time one request takes. **Throughput** is how many requests finish per second.
+A: Batching, deeper queues and bigger buffers raise throughput but add latency.
+A: Judge by percentiles (p50, p99), not averages. Tail latency is what users feel, and it compounds when one request fans out to many calls.
+
+ID: scale-up-out
+Q: Vertical vs horizontal scaling: when do you pick each?
+A: **Vertical** (bigger machine) is simple and keeps data local, but has a hard ceiling and one point of failure.
+A: **Horizontal** (more machines) scales further and survives node loss, but needs stateless services, load balancing and a data-partitioning story.
+A: Start vertical for stateful stores; scale stateless tiers horizontally first.
+
+ID: availability-nines
+Q: What downtime do 99.9% and 99.99% availability allow, and what happens with dependencies in series?
+A: **99.9%** is about 8.8 hours a year (43 minutes a month). **99.99%** is about 53 minutes a year (4 minutes a month).
+A: Dependencies in series multiply: two services at 99.9% give about 99.8%.
+A: Redundancy in parallel raises availability; a longer call chain lowers it.
+
+ID: back-of-envelope
+Q: Which quick numbers help with back-of-envelope capacity estimates, and how much estimating is enough?
+A: **Traffic:** a day is 86,400 seconds (call it 100,000), so 1M requests a day is about 12 per second. Peak is usually 2 to 3 times average.
+A: **Latency:** memory read about 100 ns, SSD read about 100 microseconds, same-datacenter round trip about 0.5 ms, cross-continent about 150 ms.
+A: Estimate briefly and only to drive a decision (one database or sharded, cache or not). Skip precision that changes nothing.
+
+ID: stateless-services
+Q: Why are stateless services easier to scale, and what do you give up?
+A: Any instance can serve any request, so a load balancer spreads traffic freely and a dead node loses nothing.
+A: State moves to a shared store or into a signed token. **The catch:** that store becomes a dependency, and signed tokens cannot be revoked before they expire.
+A: Rolling deploys and autoscaling become routine because instances are interchangeable.
+
+ID: spof
+Q: How do you find and remove single points of failure?
+A: Walk the request path and ask of each box "what if this dies?": load balancer, app, cache, DB, queue, DNS, a shared config service.
+A: Fix with redundancy (replicas, multiple zones) plus automatic failover that is actually tested.
+A: Do not forget hidden ones: one certificate, one credentials secret, one region, one person.
+
+ID: interview-framework
+Q: What steps give a system design answer a clear structure?
+A: **1.** Clarify requirements: functional, and non-functional (latency, availability, consistency).
+A: **2.** Estimate scale, then sketch the API and data model, then the high-level boxes.
+A: **3.** Deep dive on the hardest part, then name bottlenecks and trade-offs. Say what you would change if the numbers grew 10 times.
+
+ID: littles-law
+Q: What is Little's Law and how do you use it to size a service?
+A: **L = λ x W**: requests in flight equals arrival rate times average time in system.
+A: 200 req/s at 50 ms means about 10 concurrent requests; use it to size thread pools, connection pools and queues.
+A: If W doubles at the same arrival rate, in-flight work doubles, which is how a slow dependency exhausts your pool.
+
+ID: tail-latency-fanout
+Q: Why does fan-out make p99 latency worse for the caller?
+A: If one call is slow 1% of the time, a request that fans out to 100 calls hits at least one slow call about **63%** of the time (1 - 0.99^100).
+A: So the caller's typical latency behaves like the callees' p99.
+A: Mitigate with fewer hops, hedged requests, timeouts and returning partial results.
+
+ID: utilization-queueing
+Q: Why does latency explode as a server approaches 100% utilization?
+A: Queueing delay grows non-linearly: a server at 90% busy waits far longer than at 70%, even with steady arrivals.
+A: Burstiness makes it worse because queues build up during spikes and drain slowly.
+A: Plan for headroom (target 50 to 70% at peak) and autoscale on saturation, not just CPU.
+
+ID: rpo-rto
+Q: What are RPO and RTO and how do they drive a replication design?
+A: **RPO** is how much data you can lose (measured in time of writes). **RTO** is how long recovery may take.
+A: RPO near zero needs synchronous replication or quorum writes; RTO near zero needs hot standby and automatic failover.
+A: Cost rises steeply as either approaches zero, so ask the business for real numbers.
+
+ID: blast-radius
+Q: How do cells and bulkheads limit blast radius?
+A: Split users or tenants into independent **cells**, each with its own stack and data, so a bad deploy or poison request hits one cell only.
+A: Bulkheads do the same inside a service: separate pools per dependency or tenant.
+A: Trade-off: more capacity overhead and a routing layer that must itself be highly available.

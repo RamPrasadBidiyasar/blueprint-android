@@ -1,0 +1,14 @@
+<!doctype html><meta charset="utf-8"><title>Contact sheet</title>
+<style>body{margin:0;background:#999;display:flex;gap:8px;align-items:flex-start}iframe{width:360px;border:0;flex:none}</style>
+<body><script>
+/* sheet.html?lesson-id&from=0 shows one lesson as side-by-side phone columns. Add &step=2 to move every figure on. */
+var q = location.search.slice(1).split('&'), H = innerHeight, step = +((location.search.match(/step=(\d+)/) || [])[1] || 0), from = +((location.search.match(/from=(\d+)/) || [])[1] || 0);
+for (var i = 0; i < Math.floor(innerWidth / 360); i++) (function (i) {
+  var f = document.createElement('iframe'); f.style.height = H + 'px'; f.src = q[0] + '.html';
+  f.onload = function () { setTimeout(function () {
+    f.contentDocument.querySelectorAll('.nav .next').forEach(function (b) { for (var s = 0; s < step; s++) if (b.textContent !== 'Again') b.click(); });
+    f.contentWindow.scrollTo(0, (from + i) * H);
+  }, 900); };
+  document.body.appendChild(f);
+})(i);
+</script>

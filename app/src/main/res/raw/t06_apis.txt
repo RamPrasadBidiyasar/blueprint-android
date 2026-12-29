@@ -1,0 +1,80 @@
+@topic APIs and Reliability
+@about Idempotency, retries, timeouts and evolving contracts.
+
+ID: idempotency
+Q: What is an idempotency key and how does a server use it?
+A: The client sends a unique key with a request that has side effects (for example a payment). Repeating the request with the same key must not repeat the effect.
+A: The server stores the key with the result; a repeat returns the stored result instead of running again.
+A: Store the key atomically with the effect, and expire it after a sensible window.
+
+ID: pagination
+Q: Offset pagination vs cursor pagination?
+A: **Offset** (page=50&size=20) is simple, but deep pages are slow and rows shift when data changes, causing skips or duplicates.
+A: **Cursor** (after=lastSeenKey) uses an indexed seek, so it stays fast and stable on large, changing data.
+A: A cursor needs a stable, unique sort key (add the id as a tie-breaker); the trade-off is no jumping straight to page 37.
+
+ID: retries-backoff
+Q: How should clients retry failed calls safely?
+A: Retry only idempotent operations or those with an idempotency key, and only on transient errors (timeouts, 503, 429).
+A: Use **exponential backoff with jitter** so clients do not retry in lockstep. Cap attempts and total time.
+A: Retries multiply load during an outage. Use a retry budget and a circuit breaker.
+
+ID: timeouts-deadlines
+Q: Why set timeouts on every remote call, and what is deadline propagation?
+A: A call without a timeout ties up a thread and connection forever; slow dependencies then exhaust the caller.
+A: Set the timeout from what the user will wait for, and shorter for inner calls than outer ones.
+A: **Deadline propagation** passes the remaining time down the chain so downstream services stop work the caller has already given up on.
+
+ID: circuit-breaker
+Q: How does a circuit breaker work and what goes with it?
+A: **Closed:** calls flow. After enough failures it goes **open:** calls fail fast. After a wait it goes **half-open** and lets a few probes through.
+A: Failing fast protects the caller's threads and gives the dependency room to recover.
+A: Pair it with **bulkheads** and a fallback. Caveat: breakers add behaviour that is hard to test, so retry budgets and load shedding often matter more.
+
+ID: rest-grpc-graphql
+Q: REST vs gRPC vs GraphQL: when does each fit?
+A: **REST:** public APIs, cacheable resources, wide client support.
+A: **gRPC:** internal service-to-service calls; binary, typed contracts, streaming, low overhead.
+A: **GraphQL:** many different clients needing flexible shapes; costs are query complexity limits and harder caching.
+
+ID: api-evolution
+Q: How do you change an API without breaking clients?
+A: Prefer **additive** changes: new optional fields and endpoints. Clients should ignore unknown fields (tolerant reader).
+A: For breaking changes, version the API (path or header), run both versions, and announce a deprecation date.
+A: Never repurpose a field or change its meaning; add a new one.
+
+ID: http-method-idempotency
+Q: Which HTTP methods are idempotent and why does that matter for retries?
+A: **GET, PUT, DELETE, HEAD** are idempotent by definition; **POST** and usually **PATCH** are not.
+A: A client can safely retry idempotent methods after a timeout; POST needs an idempotency key.
+A: Idempotent means the same end state, not the same response (a second DELETE may return 404).
+
+ID: optimistic-concurrency-etag
+Q: How do you prevent lost updates in a REST API?
+A: Return an **ETag** or version; clients send `If-Match`, and the server answers 412 if it changed.
+A: Same idea in a DB: `UPDATE ... WHERE id=? AND version=?` and check the affected row count.
+A: Cheaper than locks and fine when conflicts are rare.
+
+ID: idempotency-in-flight
+Q: How should an idempotency-key endpoint treat a duplicate that arrives while the first is still running?
+A: Record the key as **in progress** atomically (unique constraint); a second request waits or gets 409.
+A: Store the response when finished and replay it for later duplicates.
+A: Reject the same key with a different payload (422); expire keys after a window.
+
+ID: retry-single-layer
+Q: Why retry at only one layer of a call chain?
+A: Retries multiply across layers: 3 retries at each of 5 layers is up to **243x** load on the failing dependency.
+A: Retry at the edge or one chosen layer, and cap with a retry budget (a token bucket).
+A: Retries are selfish: they spend capacity to help one request while others suffer.
+
+ID: long-running-operations
+Q: How do you design an API for an operation that takes minutes?
+A: Return **202 Accepted** with an operation id and a status URL; the client polls, or you push a webhook or event.
+A: Make the operation idempotent and store progress so it survives restarts.
+A: Provide cancel and result-expiry semantics.
+
+ID: webhook-delivery
+Q: How do you deliver webhooks reliably and securely?
+A: At-least-once delivery with retries and backoff, so receivers must be idempotent (event id).
+A: Sign payloads with an HMAC and a timestamp so receivers can verify the sender and reject replays.
+A: Give receivers a dead-letter view and a replay tool for failed deliveries.

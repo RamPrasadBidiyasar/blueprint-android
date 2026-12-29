@@ -1,0 +1,348 @@
+@module Databases
+@about Finding rows fast, keeping copies, splitting data, and picking the right store.
+
+= indexes | How an index finds your row | 6
+~ The sorted tree behind fast queries, and why more indexes is not better.
+cards: index-btree, covering-index, explain-analyze
+
+? A query took 5 ms in testing. In production, with 50 million rows, it takes 12 seconds. Same query, same code.
+
+Without an index, the database reads **every row** and checks each one. That is a full table scan. With 1,000 rows nobody notices.
+
+An index is like the index at the back of a book: a sorted list that points to the page. Because it is sorted, the database can jump instead of read.
+
+@flow Finding id 4207 in a B-tree
+root 1 0 1 … 9000 : root page
+l 0 1 1 … 3000
+m 1 1 3001 … 6000
+r 2 1 6001 … 9000
+leaf 1 2 4200 … 4210 : leaf page
+row 1 3 The row [db]
+link root>l root>r
+step root | Start at the root page. It knows which range lives below each branch.
+step root>m | 4207 is between 3001 and 6000, so follow the middle branch. Two thirds of the table is gone in one step.
+step m>leaf | One more jump, and we are at the page with 4200 to 4210.
+step leaf>row row+ | The leaf points to the row. A table with millions of rows needs only three or four jumps like this.
+@end
+
+## Order matters
+
+An index on `(country, city, age)` is sorted by country, then city, then age, like a phone book sorted by surname and then first name.
+
+- It helps a search by country, or by country **and** city.
+- It does not really help a search by city alone. You cannot find all Rahuls in a book sorted by surname.
+- Put the columns you compare with `=` first and the range column (`>`, `<`) last.
+
+## The covering index
+
+Normally the index gives you a pointer, and the database then fetches the row. If the index already holds **every column the query needs**, it can skip that trip. This is called a covering index. It is great for a very busy query, but it makes the index bigger.
+
+! Every index must be updated on every write. Ten indexes mean that one insert does eleven writes. Delete the ones nobody uses.
+
+## Your query is slow. What now?
+
+1. Run `EXPLAIN ANALYZE` in PostgreSQL and read what it really did.
+2. Look for a sequential scan on a big table.
+3. Compare the rows it **expected** with the rows it **got**. A big gap means old statistics.
+4. Check the app too. 100 small queries in a loop (N+1) are slower than one good join.
+
+> "I would add an index on user_id and created_at, because the page filters by user and sorts by date. One index does both."
+
+Q: There is an index on (country, city). Which query gets little help from it?
++ WHERE city = 'Pune' :: The index is sorted by country first, so the Pune rows are scattered all over it.
+- WHERE country = 'IN' :: This uses the first column, so the index works well.
+- WHERE country = 'IN' AND city = 'Pune' :: This uses both columns, in order.
+
+Q: Why not put an index on every column?
++ Each write has to update every index :: Inserts and updates get slower, and the indexes take up space and memory.
+- The database allows only a few indexes :: The limit is high. Cost is the problem.
+- Reads become slower :: Reads are mostly fine. Writes pay.
+
+= storage-engines | B-trees and LSM trees | 5
+~ Update in place, or write first and tidy up later.
+cards: lsm-vs-btree, tombstones
+
+? Cassandra takes writes faster than most SQL databases on the same disk. It is not better code. It made a different deal.
+
+**B-tree** (PostgreSQL, MySQL): data sits in sorted pages. To change a row, find its page and change it there. Reads are quick and steady. Writes jump around the disk.
+
+**LSM tree** (Cassandra, ScyllaDB, RocksDB): never change anything on disk. Only add, and clean up later.
+
+@flow The life of a write in an LSM tree
+w 1 0 Write
+log 0 1 Commit log [db]
+mem 2 1 Memtable : in memory
+s1 0 2.2 SSTable 1 [db]
+s2 1 2.2 SSTable 2 [db]
+s3 2 2.2 SSTable 3 [db]
+big 1 3.3 Merged file [db]
+step w>log w>mem | The write goes to a log, in case of a crash, and into a sorted table in memory. Done. No searching on disk.
+step mem>s3 | When the memory table is full, it is written out in one go as a sorted file that never changes.
+step s1 s2 s3 | Files pile up. A read may have to look in several of them, because any one could hold the newest value.
+step s1>big s2>big s3>big big+ | **Compaction** merges files in the background and keeps only the newest value of each key.
+@end
+
+| | B-tree | LSM tree |
+| Writes | Slower, random places | Very fast, in order |
+| Reads | Steady, one place | May check several files |
+| Hidden cost | Pages with empty space | Compaction uses disk and CPU |
+| Good for | Orders, accounts | Events, logs, metrics |
+
+To make reads quicker, each file has a **Bloom filter**: a tiny test that says "this key is definitely not here", so most files are skipped.
+
+## Deleting is a write
+
+If files never change, how do you delete? You write a marker that says "this is gone". It is called a **tombstone**.
+
+The old data and the tombstone both stay until compaction removes them, and Cassandra keeps tombstones for ten days by default. So a table where you constantly add and delete rows fills up with tombstones, and a read has to walk past all of them.
+
+! Do not use Cassandra as a queue. Add, read, delete, repeat is exactly the pattern that makes it crawl.
+
+> "This is mostly writes, and we read by key, so an LSM store such as ScyllaDB fits. I would watch compaction and avoid patterns with many deletes."
+
+Q: Why are writes so fast in an LSM tree?
++ They go to memory and to the end of a log :: Nothing on disk has to be found and changed.
+- They are not saved to disk at all :: The commit log is on disk, so a crash does not lose them.
+- It uses no indexes :: The files are sorted and have their own small indexes.
+
+Q: You deleted a million rows in Cassandra, and reads became slower. Why?
++ Reads now have to pass a million tombstones :: A delete adds a marker. Space comes back only after compaction.
+- The delete is still running :: It finished. The markers are the problem.
+- The index must be rebuilt :: There is no rebuild. The files never change.
+
+= replication | Copies of the database | 5
+~ One leader, several followers, and the reader who cannot see their own comment.
+cards: replication
+
+? A user posts a comment. The page reloads and the comment is not there. They post it again. Now there are two.
+
+You keep copies of the database for two reasons: to survive a broken machine, and to spread the reads. The common setup is one **leader** that takes all writes, and **followers** that copy it.
+
+@flow A write, then a read too soon
+u 1 0 User
+lead 0 1 Leader [db]
+f1 2 1 Follower [db]
+step u>lead | The user posts a comment. The write goes to the leader, and the user gets "OK".
+step lead>f1 | The leader sends the change to the follower. This takes a moment. That delay is called **replication lag**.
+step u>f1! f1! | But the page reloads right away and reads from the follower, which does not have the comment yet.
+step u>lead lead+ | **Fix:** for a few seconds after a write, send that user's reads to the leader. Everyone else can read from followers.
+@end
+
+This promise has a name: **read your own writes**.
+
+## Wait for the copy, or not?
+
+| | Leader waits (sync) | Leader does not wait (async) |
+| Write speed | Slower | Fast |
+| Leader dies | Nothing lost | The last moments can be lost |
+| Follower dies | Writes may stop | Nobody notices |
+
+Many teams pick the middle: wait for **one** follower, and let the others catch up in their own time.
+
+## When the leader dies
+
+1. Notice it. Usually a few missed heartbeats.
+2. Pick the follower with the newest data.
+3. Send the writes there.
+4. Make sure the old leader does not come back and think it is still in charge. This is called **split-brain**, and it has its own lesson.
+
+! Followers add read capacity, not write capacity. Every follower must apply every write. If writes are the problem, you need sharding.
+
+> "Reads are 95% of the traffic, so I will add read replicas. For a few seconds after a user writes, I will read from the leader so they always see their own change."
+
+Q: Your database is overloaded by writes. You add three read replicas. What happens?
++ The write load on the leader stays the same :: Every write still goes through the leader, and every replica repeats it.
+- Writes spread over four machines :: Only the leader takes writes in this setup.
+- Writes get four times faster :: They may even get slower, as the leader has more copies to send.
+
+Q: Replication is async and the leader dies. What can happen?
++ A write the user saw confirmed may be gone :: It was only on the leader when it died.
+- Nothing, the followers have everything :: They are usually a little behind.
+- All data is lost :: The followers have everything except the last moments.
+
+= sharding | Splitting data over machines | 6
+~ Choosing the split, hot partitions, and the ring that makes growing painless.
+cards: sharding, consistent-hashing, hot-partition
+
+? Your data is 20 TB and writes are at the limit of the biggest machine you can rent. Copies will not help. You need to **cut the data into pieces**.
+
+Each piece is a shard (or partition), and lives on its own machine. The whole design depends on one question: **which key decides where a row goes?**
+
+@cells Three ways to split orders
+-- **By range** (date). "All orders of last week" touches one shard. But every new order goes to the last shard, which burns while the others sleep.
+Shard 1: Jan Feb Mar
+Shard 2: Apr May Jun
+Shard 3: Jul Aug Sep!
+-- **By hash** of user id. The load is even. "All orders of user 7" is on one shard. But "all orders of last week" must ask every shard.
+Shard 1: u7+ u2 u9
+Shard 2: u4 u1 u8
+Shard 3: u3 u5 u6
+-- **By directory.** A lookup table says where each customer lives. You can give a giant customer a shard alone. But now everyone depends on that table.
+Shard 1: BigCorp^
+Shard 2: a b c
+Shard 3: d e f
+@end
+
+Choose the key so that your most common query needs **one** shard. A chat app splits by conversation. A shop splits orders by customer.
+
+## What you lose
+
+- Joins across shards. You do them in the app, or store the data twice.
+- Transactions across shards. Possible, but slow and painful.
+- Easy changes. Changing the shard key later means moving everything.
+
+## Hot partitions
+
+Hashing spreads **keys** evenly, not **traffic**. If one customer sends half of all events, their shard is on fire.
+
+Add a small bucket number to the key, such as `bigcorp-0` to `bigcorp-9`. Writes spread over ten places, and a read has to collect from ten.
+
+## Adding a machine
+
+The simple rule `hash % 4` looks fine until you buy a fifth machine. With `hash % 5`, almost every key moves.
+
+**Consistent hashing** solves this. Put machines and keys on a ring. A key belongs to the next machine clockwise. A new machine takes over only the keys just before it.
+
+@try ring
+
+> "I will shard by conversation id, because every read is for one conversation. A very large group could become hot, so I would add a time bucket to its key."
+
+Q: You shard events by date. Today's shard is overloaded and the others are idle. What is wrong?
++ All new writes carry today's date, so they hit one shard :: Range keys that grow with time always create a hot end.
+- There are too few shards :: More shards would not help. Today is still one shard.
+- The hash function is bad :: There is no hash here. That is the problem.
+
+Q: You have 4 cache nodes and use hash % N. You add a fifth. Roughly how many keys move?
++ About 80% :: With modulo, only about one key in five stays where it was.
+- About 20% :: That is what consistent hashing gives you.
+- None :: The result of the modulo changes for most keys.
+
+= isolation | Transactions that overlap | 7
+~ What can go wrong when two transactions run together, and how versions help.
+cards: isolation-levels, mvcc-vacuum
+
+? A hospital rule: at least one doctor must be on call. Two are. Both feel sick, and both press "leave" at the same second. The app checks, sees two on call, and says yes to both. Now there are none.
+
+A transaction is a group of steps that happen all together or not at all. The difficult part is not one transaction. It is **two at the same time**.
+
+@seq Write skew: the two doctors
+actor a Asha's txn
+actor d Database
+actor b Ravi's txn
+a>d how many? 2 | Asha's transaction counts the doctors on call: 2. Good, she may leave.
+b>d how many? 2 | Ravi's transaction counts too. Asha has not finished yet, so it also sees 2.
+a>d Asha off | Asha is set to off call and the transaction commits.
+b>d! Ravi off | Ravi too. Each transaction was correct on its own. **Together they broke the rule.** This is called write skew.
+@end
+
+## The usual problems, from simple to nasty
+
+| Problem | What you see |
+| Dirty read | Data that another transaction later cancels |
+| Non-repeatable read | You read a row twice and get two answers |
+| Phantom | You count twice and new rows have appeared |
+| Lost update | Two add 1 to a counter, and it grows by 1 |
+| Write skew | Two correct changes break one rule |
+
+**Isolation levels** are how many of these the database prevents for you. A stronger level is safer and slower.
+
+- **Read Committed:** you never see unfinished work. The default in PostgreSQL.
+- **Repeatable Read:** your whole transaction sees one frozen picture. In PostgreSQL this is **snapshot isolation**. It stops the first four rows of the table in PostgreSQL. It does **not** stop write skew.
+- **Serializable:** the result is as if they ran one by one. It stops everything, but the database may cancel your transaction and you must retry it.
+
+! The names do not mean the same in every database. Say what you need ("two people must not book the same seat"), then name the level in the database you use.
+
+## How can everyone see their own picture?
+
+By keeping old versions. This is **MVCC**. An update does not change the row. It writes a **new version** next to the old one.
+
+@cells Versions of one row
+-- The price is 100. Transaction A starts and takes its picture.
+Row versions: 100
+A sees: 100+
+-- Transaction B changes the price to 120 and commits. A new version appears. A still sees its own picture, and nobody had to wait.
+Row versions: 100 120^
+A sees: 100+
+-- A is finished. Nobody needs the old version now. It is a **dead** row, but it still takes up space.
+Row versions: 100% 120
+-- **VACUUM** removes dead rows. If a transaction stays open for hours, VACUUM cannot clean, and the table swells.
+Row versions: 120
+@end
+
+So readers do not block writers and writers do not block readers. The price is cleaning up.
+
+## Simple fixes for real code
+
+- Counter: `SET n = n + 1` in one statement. Never read, add, then write.
+- One row: `SELECT ... FOR UPDATE` locks it until you commit.
+- Seat booking: a unique constraint on (show, seat). The database says no to the second person.
+
+> "Two users could book the same seat, so I will put a unique constraint on show and seat. It is simpler and safer than checking in the code."
+
+Q: Which level stops the doctor problem?
++ Serializable :: It is the only standard level that prevents write skew.
+- Repeatable Read in PostgreSQL :: Both transactions see a frozen picture with two doctors, so both continue.
+- Read Committed :: It allows write skew and more.
+
+Q: Why does a transaction left open for hours hurt PostgreSQL?
++ VACUUM cannot remove old row versions it might still need :: Dead rows pile up, so tables and indexes swell.
+- It locks every table :: Readers do not block writers here.
+- It uses up all the CPU :: An idle transaction uses almost none. Space is the problem.
+
+= choosing-a-database | Which database, and why | 6
+~ SQL first, when to leave it, and how to think in Cassandra.
+cards: sql-vs-nosql, cassandra-data-modeling
+
+? "Which database would you use?" The wrong answer is a name. The right answer begins with a question: **how will you read it?**
+
+PostgreSQL is a fine first choice for most systems. It gives you joins, transactions, and the freedom to ask new questions later. Leave it only when you can name the reason.
+
+| What you need | A good fit |
+| Relations, money, transactions | PostgreSQL, MySQL |
+| Huge write volume, read by key | Cassandra, ScyllaDB |
+| One key in about a millisecond | Redis, Aerospike |
+| Nested documents that change shape | MongoDB |
+| Search inside text | Elasticsearch |
+| Sums over billions of rows | ClickHouse, BigQuery |
+| Photos and videos | Object storage such as S3 |
+
+Real systems use two or three. One of them is the **source of truth**, and the others are copies built from it.
+
+## Thinking in Cassandra
+
+In SQL you design the **data** first and write queries later. In Cassandra you write down the **queries** first, and make one table for each.
+
+```
+PRIMARY KEY ((user_id, month), sent_at)
+              ^ partition key   ^ sort order
+```
+
+The **partition key** decides which machine holds the rows. The **clustering column** sorts them inside. So "messages of user 7 in May, newest first" is one trip to one place.
+
+@cells One query, one partition
+-- The partition is (user, month). All rows in it live together on one machine, already sorted.
+u7 · May: 31~May+ 30~May+ 28~May+ …
+u7 · Apr: 29~Apr 12~Apr …
+u9 · May: 30~May 02~May …
+-- Without the month, the partition of a heavy user grows forever. Partitions of many gigabytes cause slow reads and an uneven load.
+u7: today yesterday … 2024 … 2021! …! …!
+u9: 30~May 02~May
+@end
+
+Need the same data by another field? Save it **again** in a second table. Disk is cheap. Here that is normal.
+
+What you give up: joins, easy transactions over many rows, and any question you did not plan for.
+
+! "NoSQL because it scales" is a weak answer. One PostgreSQL server can handle thousands of writes a second and terabytes of data.
+
+> "Profiles are always read by user id, millions of times a second, and never joined. So a key-value store fits. Billing stays in PostgreSQL because it needs transactions."
+
+Q: You need reports that nobody has defined yet, over customers, orders and payments. Which store?
++ A relational database :: Unknown questions and joins are exactly what SQL is good at.
+- Cassandra :: You must know every query in advance.
+- Redis :: It finds one key fast. It does not join or filter.
+
+Q: In Cassandra, what does the partition key decide?
++ Which machine holds the row :: All rows with the same partition key live together.
+- The order of rows on the screen :: That comes from the clustering columns.
+- Which columns are indexed :: It is about placement, not about indexing columns.

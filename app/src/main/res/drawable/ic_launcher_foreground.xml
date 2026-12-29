@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Blueprint mark on paper: three offset cards in ink, the front one filled with two lines of text and a green square. Safe zone is the centre 66dp. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#4D17171A"
+        android:strokeWidth="2.4"
+        android:strokeLineJoin="round"
+        android:pathData="M37,35 h30 a2.5,2.5 0 0,1 2.5,2.5 v19 a2.5,2.5 0 0,1 -2.5,2.5 h-30 a2.5,2.5 0 0,1 -2.5,-2.5 v-19 a2.5,2.5 0 0,1 2.5,-2.5 z" />
+
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#9917171A"
+        android:strokeWidth="2.4"
+        android:strokeLineJoin="round"
+        android:pathData="M41,42 h30 a2.5,2.5 0 0,1 2.5,2.5 v19 a2.5,2.5 0 0,1 -2.5,2.5 h-30 a2.5,2.5 0 0,1 -2.5,-2.5 v-19 a2.5,2.5 0 0,1 2.5,-2.5 z" />
+
+    <path
+        android:fillColor="#FF17171A"
+        android:pathData="M45,49 h30 a2.5,2.5 0 0,1 2.5,2.5 v19 a2.5,2.5 0 0,1 -2.5,2.5 h-30 a2.5,2.5 0 0,1 -2.5,-2.5 v-19 a2.5,2.5 0 0,1 2.5,-2.5 z" />
+
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFAF9F6"
+        android:strokeWidth="2.6"
+        android:strokeLineCap="round"
+        android:pathData="M49,58.5 h22 M49,65.5 h12" />
+
+    <path
+        android:fillColor="#FF1E7B4F"
+        android:pathData="M69,41 h7 v7 h-7 z" />
+</vector>

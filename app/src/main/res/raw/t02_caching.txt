@@ -1,0 +1,74 @@
+@topic Caching
+@about Where to cache, how to fill it, and how it goes wrong.
+
+ID: cache-aside
+Q: Why is cache-aside the default caching pattern, and what are its main weaknesses?
+A: **The app owns the logic.** Read the cache; on a miss read the DB and fill the cache. Only data that is actually read gets cached.
+A: **Stale reads** after writes, and a stampede of misses on a popular key.
+A: **A cold or failed cache is not just "slower":** the full read load lands on the database and can overload it, so protect the DB with limits and warm-up.
+
+ID: write-patterns
+Q: Compare write-through, write-behind and write-around.
+A: **Write-through:** write cache and DB together. Reads stay fresh, writes are slower.
+A: **Write-behind:** write the cache, flush to the DB later. Fast writes, but data can be lost if the cache dies before the flush.
+A: **Write-around:** write only to the DB, let reads fill the cache. Avoids caching data that is never read.
+
+ID: cache-stampede
+Q: What is a cache stampede and how do you prevent it?
+A: A hot key expires and many requests miss at once, all hitting the DB to rebuild the same value.
+A: **Single-flight** (one request rebuilds, others wait), a per-key lock, or serving stale while one request refreshes.
+A: Add random jitter to TTLs so keys do not expire together, and use a **soft TTL** that refreshes in the background before the hard TTL expires.
+
+ID: eviction
+Q: LRU vs LFU eviction: what does each favour, and how does Redis differ from the textbook?
+A: **LRU** evicts the least recently used item: good for recency, but one big scan can flush the cache. **LFU** keeps frequently used items: good for stable hot sets.
+A: **Redis approximates both** by sampling keys, and its LFU counter decays over time, so it does adapt when popularity shifts.
+A: TTL is separate: it bounds staleness, not memory. With a volatile-* policy and no TTLs, Redis behaves like noeviction.
+
+ID: invalidation
+Q: What are the main cache invalidation strategies?
+A: **TTL:** accept staleness up to the expiry. Simplest, always safe as a backstop.
+A: **Delete on write:** remove the key when the source changes. Prefer delete over update; updating races with concurrent writers.
+A: **Event-driven:** publish change events (for example from CDC) so every cache layer drops the key. Versioned keys avoid invalidation entirely.
+
+ID: hot-key
+Q: One key gets most of the traffic and overloads its cache node. What do you do?
+A: Add a small in-process cache with a short TTL in front of the shared cache.
+A: Replicate the key under several names (key#1 to key#N) and read a random one.
+A: For counters, shard the value and sum on read.
+
+ID: cache-layers
+Q: Name the cache layers between a user and the database, and the trade-off of going closer to the user.
+A: Browser, CDN, API gateway, in-process cache, distributed cache (Redis, Memcached), DB buffer pool.
+A: Closer to the user is faster and cheaper, but harder to invalidate and more likely to be stale.
+A: Put long-lived static content at the edge and per-user or fast-changing data in the shared cache.
+
+ID: stale-fill-race
+Q: How can cache-aside serve stale data forever even if you delete on write?
+A: Reader misses and reads the old value from the DB; writer updates the DB and deletes the key; the reader then writes the **old value** into the cache.
+A: Mitigate with short TTLs as a backstop, versioned values (only set if newer), or a delayed second delete.
+A: The TTL is the safety net that bounds how long the bad value lives.
+
+ID: negative-caching
+Q: Why cache "not found" and error results, and what is the risk?
+A: Repeated lookups for missing keys (or a failing dependency) hit the DB every time and can overload it.
+A: Cache misses with a **short TTL**, separate from positive entries.
+A: Risk: a record created right after is invisible until the TTL ends, so keep it short or invalidate on create.
+
+ID: local-vs-distributed-cache
+Q: In-process cache vs Redis: when do you pick each?
+A: **In-process:** nanosecond reads, no network, but per-instance copies diverge and each new instance starts cold.
+A: **Redis/Memcached:** shared, survives deploys, but adds a network hop and its own failure mode.
+A: Common answer: both, a small short-TTL local cache in front of the shared one, with request coalescing on a miss.
+
+ID: redis-noeviction
+Q: What happens when Redis hits maxmemory with the noeviction policy?
+A: Writes that add data return an error; reads still work.
+A: For a cache use an allkeys policy (allkeys-lru or allkeys-lfu); volatile-* policies only evict keys with a TTL.
+A: Leave RAM free for replication and AOF buffers, which are not counted against maxmemory.
+
+ID: redis-big-keys
+Q: Why are big keys and slow commands dangerous in Redis?
+A: Commands run on a single thread, so one huge key or O(N) command (KEYS, big SMEMBERS, large DEL) blocks every client.
+A: Use SCAN instead of KEYS, UNLINK for async delete, and split large collections.
+A: In Redis Cluster a big or hot key also pins load to one slot, so adding nodes does not help.

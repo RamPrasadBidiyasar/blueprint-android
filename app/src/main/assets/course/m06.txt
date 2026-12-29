@@ -1,0 +1,327 @@
+@module APIs and Reliability
+@about Calls between services that fail, repeat, time out and change over the years.
+
+= api-styles | REST, gRPC, GraphQL, and changing them | 5
+~ Which style fits which caller, and how to change an API without breaking anyone.
+cards: rest-grpc-graphql, api-evolution
+
+? Your mobile app makes seven calls to draw one screen. Your internal services spend more time on JSON than on work. One style does not fit both.
+
+| | REST | gRPC | GraphQL |
+| Format | JSON over HTTP | Binary, typed | JSON, the client chooses the fields |
+| Best for | Public APIs | Service to service | Many different screens |
+| Easy to cache | Yes | No | Hard |
+| Watch out | Too many small calls | Browsers need a proxy | One query can be huge |
+
+@flow A common mix
+app 0 0 Mobile app
+partner 2 0 Partner
+gw 1 1 Gateway
+o 0 2 Orders
+p 1 2 Prices
+u 2 2 Users
+step partner>gw | Partners get **REST**. Everyone knows it, and they can try it with curl.
+step app>gw | The app talks to the same gateway. If the screens are very different, GraphQL can fit here: one call, only the fields needed.
+step gw>o gw>p gw>u | Inside, services use **gRPC**: small messages, a strict contract, and generated code.
+@end
+
+## Changing an API
+
+An API is a promise to people you cannot see. Assume that somebody uses every field.
+
+- **Adding** is safe: new optional fields, new endpoints.
+- **Removing, renaming, or changing the meaning** breaks someone.
+- Readers should **ignore fields they do not know**. Then adding really is safe.
+
+When you must break it:
+
+1. Publish `/v2` next to `/v1`.
+2. Tell people, with a date.
+3. Measure who still calls `/v1`, and talk to them.
+4. Switch it off when the traffic is gone.
+
+! The most dangerous change is keeping the name and changing the meaning. If `amount` goes from rupees to paise, nothing crashes. Everything is just wrong.
+
+> "REST for partners, gRPC inside. I will only add optional fields, and use a new version for anything that breaks."
+
+Q: Which change is safe for existing clients?
++ Adding an optional field to a response :: Clients that ignore unknown fields will not notice.
+- Renaming userId to customerId :: Every client that reads userId breaks.
+- Returning amounts in paise instead of rupees, with the same field name :: Nothing crashes, but every number is wrong.
+
+Q: 40 internal services call each other millions of times a minute. Which style fits best?
++ gRPC :: Small binary messages and typed contracts are made for this.
+- GraphQL :: Its strength is flexible screens for clients, not internal calls.
+- REST with a lot of caching :: It works, but these are mostly not cacheable reads.
+
+= idempotency | Safe to press twice | 6
+~ The key that stops a double payment, even when both requests arrive together.
+cards: idempotency, idempotency-in-flight, http-method-idempotency
+
+? You tap "Pay". The wheel spins, and the train goes into a tunnel. Did the payment go through? You tap again.
+
+The app cannot tell the difference between "the request never arrived" and "the answer never came back". So it must be **safe to ask twice**.
+
+@seq Pay twice, charged once
+actor a App
+actor s Payments
+actor b Bank
+a>s pay, key K1 | The app makes up a random key for this payment, K1, and sends it along.
+note s save K1: running | The server first saves K1 with the state "running". A unique constraint makes sure only one request can do that.
+s>b charge 500 | It charges the card and saves the result next to K1.
+s>a!! OK | The answer is lost in the tunnel.
+a>s pay, key K1 | The app tries again with the **same key**.
+s>a OK (saved) | The server knows K1. It sends back the saved answer and does **not** charge again.
+@end
+
+## The case most people miss
+
+What if the second request arrives while the first is **still running**? Then there is no saved answer yet.
+
+- The unique constraint stops the second one from starting.
+- Tell the client to wait: answer **409 Conflict**, or hold the request until the first is done.
+
+More rules:
+
+- The **client** makes the key, once for each thing the user wants. Not once for each try.
+- Same key but a different amount? Refuse it. That is a bug in the client.
+- Save the key in the same transaction as the effect.
+- Delete old keys after a day or so.
+
+## Which HTTP methods are safe to repeat?
+
+| Method | Repeat it? |
+| GET, HEAD | Yes, it only reads |
+| PUT | Yes, "set it to this" |
+| DELETE | Yes, gone is gone |
+| POST | **No**, it may create a second one |
+| PATCH | It depends |
+
+Idempotent means the **state** is the same afterwards, not the answer. The second DELETE may say 404, and that is fine.
+
+> "The client sends an idempotency key with each payment. I save it with a unique constraint before I call the bank, so two requests at the same moment cannot both charge."
+
+Q: Who should create the idempotency key?
++ The client, once for each payment the user wants to make :: A retry then carries the same key, and the server can recognise it.
+- The server, for each request :: Both tries would get different keys.
+- The client, new for every try :: Then each try looks like a new payment.
+
+Q: Two requests with the same key arrive at the same moment. What stops a double charge?
++ A unique constraint on the key, written before the charge :: The database lets only one of them in.
+- Checking if the key exists, then inserting it :: Both can check before either one inserts.
+- A short timeout :: It does not help when they arrive together.
+
+= pagination-updates | Pages and lost updates | 5
+~ Why page 5,000 is slow, and how two editors can avoid overwriting each other.
+cards: pagination, optimistic-concurrency-etag
+
+? You scroll a feed. New posts come in while you read, and on page 2 you see three posts you have already seen.
+
+@cells Two ways to ask for the next page
+-- **Offset:** page 1 is "skip 0, take 3".
+Feed: G+ F+ E+ D C B A
+-- A new post H arrives. Page 2 is "skip 3, take 3", so E comes **again**.
+Feed: H^ G F E! D+ C+ B A
+-- **Cursor:** "give me 3 posts older than E". New posts at the top change nothing.
+Feed: H^ G F E D+ C+ B+ A
+@end
+
+Offset has a second problem. To skip 100,000 rows, the database must **read** 100,000 rows and throw them away. A cursor uses the index and jumps right there.
+
+```
+SELECT ... WHERE (created_at, id) < (?, ?)
+ORDER BY created_at DESC, id DESC LIMIT 20
+```
+
+Why the `id` too? Two posts can have the same time. Without a tie-breaker one of them gets lost.
+
+The price: a cursor cannot jump to page 37. Endless scroll does not need that. An admin table might, and there offset is fine.
+
+## The lost update
+
+Two people open the same product. One changes the price, the other the description. Both press save. The second save writes **the whole product** and puts the old price back.
+
+@seq Catching it with a version
+actor a Asha
+actor s Server
+actor b Ravi
+s>a product, v7 | Asha opens the product. It is version 7.
+s>b product, v7 | Ravi opens it too. Also version 7.
+a>s save if v7 | Asha saves: "only if it is still version 7". It is. Now it is version 8.
+b>s! save if v7 | Ravi saves with version 7. But it is already 8.
+s>b! 412: changed | The server refuses. Ravi's app loads the new version and he can try again.
+@end
+
+In HTTP the version is the **ETag** header, and the client sends it back as `If-Match`. In SQL it is one line:
+
+```
+UPDATE product SET ..., version = 8
+WHERE id = 42 AND version = 7
+```
+
+If it changed 0 rows, somebody was faster.
+
+This is **optimistic** locking: assume no clash, and check at the end. It is best when clashes are rare. If everybody fights over one row, a real lock wastes less work.
+
+> "I will page with a cursor on created_at and id. For edits, a version column, so the second writer gets an error and does not silently overwrite the first."
+
+Q: Why does a cursor need a unique column such as the id?
++ Rows with the same timestamp could be skipped or repeated :: The id breaks the tie, so each position is exact.
+- The database needs it to use an index :: An index on the date alone works, but it is not exact.
+- It hides the date from users :: That is not the reason.
+
+Q: UPDATE ... WHERE id = 42 AND version = 7 changes 0 rows. What does it mean?
++ Someone else changed the row since you read it :: Read it again, then decide what to do.
+- The database is down :: You would get an error.
+- The new value is the same as the old one :: The version would still match, and the row would count as changed.
+
+= timeouts-retries | Timeouts and retries | 6
+~ Why waiting forever kills you, and why trying again can kill the other side.
+cards: timeouts-deadlines, retries-backoff, retry-single-layer
+
+? The payment service has a bad minute. Every client tries again at once. Now it gets three times its normal load, on its worst day. It never gets up again.
+
+## Timeouts first
+
+A call without a timeout can wait forever. Each waiting call holds a thread and a connection. When all of them are waiting, your service is dead too.
+
+- Start from what the **user** will accept, for example 2 seconds.
+- Inner calls need a **shorter** timeout than outer ones. Otherwise you keep working on an answer that nobody is waiting for.
+- Better still, pass on the time that is left: "you have 800 ms". This is a **deadline**. gRPC does it for you.
+
+## Then retries, with care
+
+@cells 1,000 clients try again
+-- **At once:** all come back together, again and again. The service never gets a free moment.
+Second 1: 1000!
+Second 2: 1000!
+Second 3: 1000!
+Second 4: 1000!
+-- **Backoff** (wait 1, 2, 4 seconds): fewer waves, but each wave still hits together.
+Second 1: 1000!
+Second 2: 1000!
+Second 3: 0
+Second 4: 1000!
+-- **Backoff with jitter** (a random wait): the waves become flat, and the service can breathe.
+Second 1: 1000!
+Second 2: 260+
+Second 3: 240+
+Second 4: 190+
+@end
+
+Before you retry, ask three things:
+
+1. **Is it safe?** Only if the operation is idempotent.
+2. **Can it help?** For a timeout, 503 or 429, yes. For a 400 (bad request), never.
+3. **Who retries?** Only **one** layer.
+
+@try retries
+
+That is why one layer should retry, usually the one nearest to the user. Also set a **retry budget**: retries may be at most 10% of normal traffic. When everything fails, that stops the storm.
+
+> "Every call gets a timeout. I retry once or twice with backoff and jitter, only idempotent calls, and only at one layer, with a budget."
+
+Q: The outer call has a 2 second timeout and the inner one 5 seconds. What is wrong?
++ The inner service works on answers nobody waits for :: After 2 seconds the caller is gone, but the work goes on and takes capacity.
+- Nothing, longer is safer :: Longer waits hold threads and waste work.
+- The outer timeout is too short :: It depends on the user. The problem is that inner is longer than outer.
+
+Q: A call returns 400 Bad Request. What should the client do?
++ Not retry, and fix the request :: The same bad request gives the same answer each time.
+- Retry with backoff :: That is for temporary errors such as 503.
+- Retry once, immediately :: It will fail in the same way.
+
+= circuit-breaker | Circuit breakers and bulkheads | 5
+~ Stop calling a service that is down, and keep its trouble in one place.
+cards: circuit-breaker
+
+? The recommendations service is down. Each product page waits 2 seconds for it, then gives up. The shop is slow, for a part of the page that nobody would miss.
+
+If the last 50 calls failed, call number 51 will probably fail too. So do not make it. That is a **circuit breaker**, like the one in your house: too much trouble, and it opens.
+
+@flow The three states
+closed 1 0 Closed : calls go through
+open 0 1.5 Open : fail at once
+half 2 1.5 Half-open : a few tests
+step closed+ | **Closed** is the normal state. Calls go through, and the breaker counts failures.
+step closed>open! open! | Half of the last calls failed. The breaker **opens**.
+step open! | Now calls fail **at once**, without waiting. Your threads are free, and the other service gets a rest.
+step open>half | After 30 seconds it lets a few test calls through.
+step half>closed closed+ | They work. Back to normal.
+step half>open! open! | Or they fail, and it opens again for another 30 seconds.
+@end
+
+## What do you show instead?
+
+Failing fast is only half of it. Decide on a **fallback**:
+
+| Broken part | Fallback |
+| Recommendations | Best sellers, or hide the box |
+| Prices | The last known price, if that is allowed |
+| Payment | None. Say so clearly, and keep the cart |
+
+## Bulkheads
+
+A ship has walls inside, so that one hole does not sink it. Do the same with threads: give each dependency its **own small pool**. If recommendations may use only 10 of your 200 threads, it can never take all 200.
+
+! A breaker is one more thing that can go wrong. Too sensitive, and it opens because of a small hiccup. Timeouts and bulkheads come first. Test what your app does when a breaker is open, before production tests it for you.
+
+> "Recommendations are optional, so I give them a small pool, a 200 ms timeout and a breaker. If it opens, we just hide that box."
+
+Q: What does an open breaker do with a new call?
++ It fails it at once, without calling the service :: You save the wait, and the service gets a rest.
+- It puts it in a queue for later :: A breaker does not store calls.
+- It sends it to another server :: That is the job of a load balancer.
+
+Q: What do you gain from a separate small thread pool for each dependency?
++ One slow dependency cannot use up all threads :: The trouble stays in its own pool.
+- Each call becomes faster :: It limits damage. It does not add speed.
+- You need fewer threads in total :: Often you need a few more.
+
+= long-work | Work that takes minutes | 5
+~ Answer now and finish later: 202, polling and webhooks.
+cards: long-running-operations, webhook-delivery
+
+? "Export all my data" takes four minutes. The browser gives up after one. The user clicks again, and now you have two exports running.
+
+Do not keep the caller waiting. Take the order, give them a number, and do the work in the background, like a counter at a restaurant.
+
+@seq Take a number
+actor c Client
+actor a API
+actor w Worker
+c>a POST /exports | The client asks for an export.
+a>w job 42 | The API saves the job and puts it in a queue.
+a>c 202, job 42 | It answers at once: **202 Accepted**, and "look at /exports/42".
+c>a how is 42? | The client can ask now and then. This is **polling**.
+a>c running, 60% | The worker saves its progress, so a restart does not start from zero.
+w>a done | The work is finished. The file is stored.
+a>c webhook: done | Or the server calls the **client**: that is a **webhook**. No more asking.
+@end
+
+Two clicks, two exports? Use an idempotency key, as in the payments lesson.
+
+Also think about: can the user cancel? How long do you keep the file?
+
+## Webhooks: you call them
+
+You now send messages to servers that you do not control. They will be down, slow, or wrong.
+
+- **Retry** with backoff, over hours or days. So the receiver may get an event twice. Give each event an **id**.
+- **Sign** it. Anybody can send a POST to that URL. Put an HMAC signature and the time in a header, so the receiver can check that it came from you and is not an old copy.
+- Do not promise the **order**. "Shipped" can arrive before "paid".
+- Show the customer what failed, with a button to send it again.
+
+When you **receive** webhooks: save it, answer 200 quickly, and do the work afterwards.
+
+> "I return 202 with a job id and do the work from a queue. Clients can poll, and big partners can register a webhook, signed and with retries."
+
+Q: What does 202 Accepted tell the client?
++ I have your request, but it is not finished :: The client then checks a status URL or waits for a webhook.
+- It is finished :: That would be 200 or 201.
+- Please send it again later :: That would be 503 or 429.
+
+Q: A webhook receiver gets the same event twice. Whose bug is it?
++ Nobody's, this is normal :: Retries mean at least once. The receiver checks the event id.
+- The sender's, it should send once :: If the 200 is lost, the sender cannot know that it arrived.
+- The receiver's network :: It is part of how delivery works, not a fault.

@@ -1,0 +1,590 @@
+@module Classic Designs
+@about Nine full designs. Each one uses the ideas from the earlier topics.
+
+= url-shortener | Design a URL shortener | 7
+~ The classic warm-up: ids, redirects and a lot of reads.
+cards: url-shortener
+
+? "Design bit.ly." It looks too easy. That is why interviewers like it: there is room to show how deep you can go.
+
+## 1. Ask and size
+
+- Make a short link, and open it. Perhaps count clicks.
+- 100 million new links a month: about **40 writes a second**.
+- 100 reads for each write: about **4,000 reads a second**, 12,000 at peak.
+- 500 bytes each, for 5 years: 6 billion links, about **3 TB**.
+
+Reads are the problem, not writes. And a link almost never changes, so caching will work very well.
+
+## 2. The heart: where does the code come from?
+
+Seven characters out of a-z, A-Z, 0-9 (**base62**) give 62⁷, about 3.5 trillion codes. Enough.
+
+| Way | Good | Bad |
+| Hash the URL, take 7 characters | Simple | Two URLs can get the same code |
+| Random code, check if it is free | Cannot be guessed | An extra check for each write |
+| Counter, written in base62 | Never a clash | Easy to guess the next one |
+
+A good answer: a counter. So that not every link needs a trip to one counter, each server fetches **a block of 1,000 numbers** and uses them up. If it crashes, a few numbers are lost. Nobody cares.
+
+## 3. The path
+
+@flow Make a link, open a link
+u 1 0 User
+api 1 1 API
+id 0 1 Id blocks
+c 0 2.2 Cache [db]
+db 2 2.2 Links [db]
+k 1 3.2 Clicks [q]
+link api>id
+step u>api api>id | **Create.** The server takes the next number from its block and turns it into a code such as `aZ3kP9x`.
+step api>db | It saves code and URL in a key-value store. No joins and one key, so this splits easily over many machines.
+step u>api api>c c+ | **Open.** Look in the cache first. A few popular links get most of the clicks, so nearly everything is found here.
+step api>db api>c | A miss: read the database and fill the cache.
+step api>k api>u | Send the redirect at once. The click goes to a queue and is counted later. The user never waits for it.
+@end
+
+## 4. The question they will ask: 301 or 302?
+
+- **301** (permanent): the browser remembers it and never asks you again. Less load, but you do not see the clicks.
+- **302** (temporary): each click comes to you. Choose this if you count clicks.
+
+## 5. Where does it break?
+
+- A link goes viral: a hot key. Keep it in each server's memory for a few seconds.
+- Codes that count up can be guessed. If links are private, use random codes.
+- Bad people will use it. Check new URLs against a list of known bad sites, and limit the rate for each user.
+
+> "It is read-heavy and links do not change, so I would put most of the work on the cache. Codes come from a counter in blocks, so there are no clashes and no central bottleneck."
+
+Q: You need exact click numbers. Which redirect do you use?
++ 302 :: The browser asks you each time, so you see every click.
+- 301 :: Browsers remember it and go directly to the target next time.
+- It makes no difference :: 301 is cached by browsers, 302 normally not.
+
+Q: Why do servers fetch numbers in blocks of 1,000?
++ So they do not need the central counter for each new link :: One trip for a thousand links.
+- So the codes get shorter :: The length depends on how big the numbers are.
+- So that no number is ever lost :: Some are lost when a server crashes, and that is fine.
+
+= news-feed | Design a news feed | 7
+~ Push or pull, and the problem with celebrities.
+cards: news-feed
+
+? You open the app. Within 200 ms you see the newest posts from 500 people you follow. Where do they come from so fast?
+
+## 1. Size
+
+300 million users a day, each opens the feed 10 times: about **35,000 reads a second**. Each tenth user posts: about **350 posts a second**. So reads are 100 times the writes. Do the work when **writing**, if you can.
+
+## 2. Push or pull
+
+@cells Asha posts. How does it get to her followers?
+-- **Pull** (fan-out on read). Asha saves the post once. Each follower who opens the app collects the posts of all 500 people they follow, and sorts them.
+Asha: post^
+Ravi opens: ask~500~people! sort!
+-- **Push** (fan-out on write). When Asha posts, it is copied into the ready-made feed of each follower. Opening the app is then one quick read.
+Asha: post^
+Ravi's feed: Asha^ Om Lia
+Mia's feed: Asha^ Zoe Om
+@end
+
+| | Push | Pull |
+| Reading | Very fast | Slow |
+| Writing | One copy for each follower | One |
+| Wasted work | Feeds of people who never come | None |
+
+With push, an ordinary user with 200 followers causes 200 small writes. Fine.
+
+## 3. The celebrity
+
+A film star has 80 million followers. One post, 80 million writes. It takes minutes, and it blocks everyone else's posts.
+
+So use **both**:
+
+@flow The mixed design
+p 0 0 Normal user
+s 2 0 Star
+q 0 1 Fan-out : queue [q]
+f 0 2.1 Feeds in Redis [db]
+st 2 1.5 Posts of stars [db]
+r 1 3.1 Reader
+step p>q q>f | A normal user posts. Workers push the **post id** into the feeds of the followers.
+step s>st | A star posts. Nothing is pushed. The post is only saved.
+step r>f | A reader opens the app and gets their ready-made feed...
+step r>st | ...plus the latest posts of the few stars they follow...
+step r+ | ...and both are merged. Then load the text and pictures for the ids, from a cache.
+@end
+
+## 4. Details that score points
+
+- Keep only **ids** in the feed, not the posts. If a post is edited or deleted, you change it in one place.
+- Keep only about 500 entries for each user. Nobody scrolls further. For those who do, use pull.
+- Do not push to people who have not been there for a month. Build their feed when they come back.
+- Pages with a **cursor**, so that new posts do not shift everything.
+
+> "I would push for normal users and pull for accounts with very many followers, and merge when reading. Feeds hold only ids and are capped at a few hundred."
+
+Q: Why not simply push for everyone?
++ One post of a star would cause tens of millions of writes :: This takes long and blocks the queue for all others.
+- Because reads would become slow :: Reads are the strong side of push.
+- Because Redis cannot hold lists :: It can, and feeds are often stored that way.
+
+Q: Why keep only post ids in the feed?
++ Edits and deletes are then made in one place :: And millions of copies need much less memory.
+- Ids can be sorted and posts cannot :: You could sort both.
+- Because posts are secret :: Rights are checked separately.
+
+= chat | Design a chat app | 7
+~ Open connections, message order, and phones that are switched off.
+cards: chat-system
+
+? Asha in Pune writes "hi". Ravi in Delhi sees it half a second later. The server had to send something to a phone that did not ask for it. How?
+
+## 1. Keep the line open
+
+With normal HTTP the client asks and the server answers. For chat, each phone keeps one **WebSocket** open, and both sides can send at any time.
+
+A server can hold perhaps 100,000 open connections, since most of them are quiet. 50 million users online means about **500 connection servers**. Now you need to know: **which server is Ravi connected to?**
+
+@flow One message from Asha to Ravi
+a 0 0 Asha
+g1 0 1 Gateway 1
+ch 1 1.7 Chat service
+db 1 2.8 Messages [db]
+se 1 0.6 Who is where [db]
+g2 2 1 Gateway 2
+r 2 0 Ravi
+push 2 2.3 Push service
+step a>g1 g1>ch | Asha's message goes over her open connection to the chat service.
+step ch>db db+ | **First save it.** Then tell Asha "sent" (one tick). From now on it cannot be lost.
+step ch>se | Where is Ravi? A table in Redis says: gateway 2.
+step ch>g2 g2>r r+ | Gateway 2 sends it down Ravi's connection. His phone confirms: **two ticks**.
+step ch>push g2! | Ravi is offline? Then send a push notification. The message waits in the database until he is back.
+@end
+
+## 2. The right order
+
+Phone clocks are wrong. So the server gives each message a **number inside the conversation**: 41, 42, 43.
+
+- The phone sorts by this number.
+- If it has 41 and gets 43, it knows 42 is missing, and asks for it.
+- After being offline it says: "my last one was 41", and gets the rest.
+
+You need order inside **one** conversation only, so give all messages of a conversation to the same partition.
+
+## 3. No doubles
+
+The connection breaks after sending. Did it arrive? The phone sends it again with the **same id that it made up itself**. The server knows the id and does not save it twice.
+
+## 4. Storage
+
+Lots of writes, and reads are always "the latest messages of this conversation". That fits Cassandra or ScyllaDB: partition key `(conversation, month)`, sorted by number.
+
+## 5. Groups
+
+A group of 50: send it to 50. A channel with 500,000 people is different: do not send it to everyone. They load it when they open it. It is the celebrity problem again.
+
+"Online" and "typing" may get lost. Do not save them, and do not send them to everyone all the time.
+
+> "I save the message before I confirm it, and number it within the conversation. So a phone that was offline just asks for everything after its last number."
+
+Q: How should messages be ordered?
++ By a number the server gives within each conversation :: It does not depend on phone clocks, and gaps can be noticed.
+- By the time on the sender's phone :: Phone clocks can be minutes off.
+- By one global counter for all chats :: It would be a bottleneck, and you need order only within a conversation.
+
+Q: When does the sender get the first tick, "sent"?
++ After the server has saved the message :: If the server dies after that, the message is still there.
+- As soon as the server receives it :: If it crashes before saving, the message is gone and the sender thinks it was sent.
+- When the other person has read it :: That is another tick.
+
+= notifications | Design a notification system | 6
+~ One event, three channels, and nobody gets woken up at night.
+cards: notification-system
+
+? "Your order has been shipped." As a push, an SMS and an email. 10 million a day. The SMS company is down at the moment, and a user who gets the same SMS four times will leave you.
+
+## 1. Two kinds of message
+
+- **Urgent:** a login code. It must arrive within seconds.
+- **Not urgent:** "20% off". It may take an hour.
+
+They must **not** share a line. Otherwise a campaign for 5 million people stands in front of your login code.
+
+@flow From event to phone
+ev 1 0 Order service
+api 1 1 Notify API
+pref 0 1 Preferences [db]
+q1 0 2.1 Urgent [q]
+q2 2 2.1 Normal [q]
+w 1 3.1 Workers : per channel
+ext 1 4.1 SMS company
+dlq 2 4.1 Dead letters [q]
+step ev>api | Services only say **what** happened: "order 7 shipped, user 42". They know nothing about SMS or email.
+step api>pref | Does the user want this? On which channel? Is it night there? Have they unsubscribed?
+step api>q1 api>q2 | Build the text from a template, then into the right queue.
+step q1>w q2>w w>ext | Each channel has its own workers. If email is slow, SMS does not notice.
+step w>ext! ext! w>dlq | The SMS company is down. Try again with growing waits, switch to a second company, and give up in the end.
+@end
+
+## 2. No doubles
+
+Each notification has a key, such as `order-7-shipped-sms`. Before sending, the worker checks whether it was already sent.
+
+You cannot get to 100%. If the worker crashes right after the SMS company said OK, nobody knows about it. Some companies accept an idempotency key. Use it if they do.
+
+## 3. Being polite
+
+- **Quiet hours** in the time zone of the **user**.
+- At most a few advertising messages a day for each person.
+- Collect: "Asha and 12 others liked your photo", not 13 messages.
+- The SMS company allows 500 a second. Your workers must respect that (a token bucket).
+
+## 4. Did it arrive?
+
+Save a status: created, sent, delivered, failed. The companies report back by webhook. If a phone's push address is no longer valid, delete it.
+
+> "Producers publish events and know nothing about channels. Urgent messages have their own queue, so a marketing campaign can never delay a login code."
+
+Q: A campaign goes to 5 million people. How do login codes still arrive at once?
++ They have their own queue and workers :: The long line of the campaign does not affect them.
+- Send the campaign faster :: It would still stand in front.
+- Send login codes twice :: Both would be in the same long line.
+
+Q: Why does the order service not call the SMS company itself?
++ Then every service would have to know about preferences, retries and companies :: One place for it, and the order service is not slowed down by SMS problems.
+- It is forbidden to call it directly :: It would work, and you would regret it.
+- SMS companies only accept queues :: They have normal HTTP APIs.
+
+= video-streaming | Design video streaming | 8
+~ Small pieces, many qualities, the edge, and a limit on screens.
+cards: video-streaming, concurrent-stream-limit
+
+? 8 p.m., the final. Ten million people watch the same match. At 5 Mbit/s each, that is **50 terabits a second**. No data centre can send that. So who does?
+
+## 1. Cut it into pieces
+
+The video is not sent as one long file. It is cut into pieces of 2 to 6 seconds, and each piece is made in several qualities. A text file, the **manifest**, lists them all. This is **HLS** or **DASH**.
+
+@cells The player chooses, piece by piece
+-- All qualities are ready. The player begins low, so that it starts quickly.
+1080p: 1 2 3 4 5 6
+720p: 1 2 3 4 5 6
+360p: 1+ 2 3 4 5 6
+-- The network is good, so it goes up. No reload, just the next piece in better quality.
+1080p: 1 2 3+ 4+ 5 6
+720p: 1 2+ 3 4 5 6
+360p: 1+ 2 3 4 5 6
+-- You step into a lift. The next piece is small, and the video does not stop. This is **adaptive bitrate**, and the **player** decides.
+1080p: 1 2 3+ 4+ 5 6
+720p: 1 2+ 3 4 5 6
+360p: 1+ 2 3 4 5+ 6
+@end
+
+## 2. Let the edge do the work
+
+The pieces are ordinary files over HTTP, and everybody watches the same ones. Perfect for a **CDN**.
+
+@flow Two separate paths
+enc 0 0 Encoder
+org 0 1.1 Origin [db]
+cdn 1 2.1 CDN edge : near the user
+pl 1 3.2 Player
+api 2 2.1 Play API
+ses 2 1 Sessions [db]
+step enc>org | The live picture is turned into pieces in five qualities and stored at the **origin**.
+step org>cdn | The first viewer in a city asks for piece 812. The CDN does not have it, and gets it **once**.
+step cdn>pl cdn+ pl+ | The next 100,000 viewers get it from the CDN. The origin does not notice.
+step pl>api api>ses | Login, rights and the start of playback go another way: the **control path**.
+step api! cdn>pl | Why separate? When everyone logs in at 8 p.m. and the login is struggling, those who are already watching keep watching.
+@end
+
+## 3. Live is harder
+
+- All players ask for the new piece in the **same second**. If it is not yet at the CDN, thousands of requests go to the origin. The CDN must combine them into one (**single-flight**).
+- **Delay:** 6-second pieces with three in the buffer are about 20 seconds behind. Your neighbour shouts "goal" first. Shorter pieces bring less delay, but more requests and more risk of stopping.
+
+## 4. "Only two screens at a time"
+
+Someone shares their password. How do you limit it to N streams?
+
+1. At the start, the player asks for a **session**. A script in Redis counts the sessions of this account, and adds one if there is room, **in one step**.
+2. Every 30 seconds the player says "still here" (a **heartbeat**).
+3. If it stops, the entry expires after about 90 seconds, and the place is free.
+
+Why not wait for "stop"? Because nobody says goodbye. Apps crash and phones run out of battery.
+
+And if Redis is down during the final? Decide it beforehand. Most let people watch: a few extra screens are cheaper than ten million angry fans.
+
+> "Video goes through the CDN, and only control traffic reaches us. I keep those two paths apart, so a login storm cannot stop running streams."
+
+Q: Who decides which quality is loaded next?
++ The player :: It measures the network and its buffer and picks the next piece.
+- The origin server :: It only stores the pieces and does not know the viewer's network.
+- The CDN :: It delivers what it is asked for.
+
+Q: How do you notice that a viewer's phone has died?
++ The heartbeats stop and the session expires :: You do not depend on a message that may never come.
+- The app sends "stop" :: A dead phone sends nothing.
+- The CDN reports it :: It sees single requests, not sessions.
+
+= ad-server | Design an ad server | 7
+~ A hundred milliseconds to choose an ad, including an auction.
+cards: ad-serving, header-bidding
+
+? A page is loading. In the time of one blink you must know who the user is, find the fitting ads out of 50,000, hold an auction, and answer. If you are late, you earn nothing.
+
+## 1. The budget is time
+
+@bars 100 milliseconds, spent before you start
+Network, there and back | 30 | 30 ms
+User profile | 5 | 5 ms
+Find fitting campaigns | 5 | 5 ms
+Ask outside bidders | 50 | 50 ms, in parallel
+Rank and answer | 5 | 5 ms
+@end
+
+There are 5 ms to spare. So: **no** normal database on this path, and nothing one after another that could run side by side.
+
+@flow One ad request
+u 1 0 Page
+ad 1 1 Ad server : campaigns in RAM
+pr 0 1 Profiles [db]
+b1 0 2.1 Bidder A
+b2 2 2.1 Bidder B
+k 1 3 Kafka [q]
+bill 1 4 Billing
+step u>ad | "Banner, 300×250, user 42, sports page."
+step ad>pr | The profile comes from a very fast key-value store such as Aerospike or Redis. About 1 ms.
+step ad+ | All campaigns are **in the server's memory** and are refreshed in the background. Filter: country, device, budget, how often seen.
+step ad>b1 ad>b2 | At the same time ask outside bidders over OpenRTB, with a deadline (`tmax`).
+step b1>ad b2>ad! b2! | A answers after 40 ms. B is late. **Go on without B.** A slow bidder loses its chance, not your page.
+step ad>u u+ | The best bid wins, and the answer goes out.
+step ad>k k>bill | What was shown and clicked is written to Kafka. Billing happens later, never on the way to the user.
+@end
+
+## 2. If the profile store is slow?
+
+Do not wait. After 5 ms continue without a profile and show a general ad. Earning a little is better than nothing. **Each** step needs such a plan B.
+
+## 3. Header bidding
+
+Who holds the auction?
+
+| | In the browser | On the server |
+| How | JavaScript asks all bidders | One request to your server, which asks them |
+| Good | Bidders know the user's cookies | The page is fast |
+| Bad | The phone does all the work | The user is harder to recognise |
+
+Today most auctions are **first-price**: the winner pays what they bid. So bidders bid a little lower than they would really pay (*bid shading*), and you set a lowest price (the **floor**).
+
+## 4. Where does it break?
+
+- A bidder is always late: ask it less often, or not at all for some time (a circuit breaker).
+- Campaigns in memory can be a minute old. That is fine, except for "stop now". Send this one directly to all servers.
+
+> "The hard limit is 100 ms, so campaigns live in memory, bidders are asked in parallel with a deadline, and I go on with whoever has answered."
+
+Q: One of eight bidders has not answered after the deadline. What do you do?
++ Hold the auction with the seven answers :: Waiting costs you the whole page view.
+- Wait for it, as it may bid the most :: The page is late, and then nobody earns anything.
+- Start the request again :: The time is already gone.
+
+Q: Why are the campaigns kept in the memory of each server?
++ A database query for each request would use up the time :: Memory takes microseconds, and one minute old is good enough.
+- Campaigns are too big for a database :: They are rather small. Speed is the reason.
+- So that billing is exact :: Billing uses the events from Kafka.
+
+= ad-counting | Count ads, budgets and clicks | 7
+~ Good enough right now, exact for the invoice.
+cards: frequency-capping, budget-pacing, impression-dedup
+
+? A customer pays for 1,000 views a day. At 9:05 in the morning all of them are used up. And one person has seen the same ad 47 times. Three counting problems in one.
+
+The big idea: there are **two kinds of number**.
+
+| | For deciding | For the invoice |
+| When | Now, in 1 ms | Some hours later |
+| Exact? | Nearly | Yes |
+| Where | Redis, Aerospike | Kafka, then a warehouse |
+
+If you try to have one number for both, it will be slow **and** wrong.
+
+## 1. Not more than 3 times a day for each person
+
+A counter for each user and campaign: `cap:user42:camp7`. It deletes itself after 24 hours.
+
+- Read it **before** choosing the ad. Get all counters of a user in one trip.
+- Raise it **after** the ad was really shown, from the event stream.
+
+In between there is a gap of a second or so. Someone may see an ad 4 times. Nobody will complain. If you made it exact, every ad request would have to wait.
+
+## 2. Make the budget last the whole day
+
+@cells A daily budget of 1,200
+-- Without pacing. The money is gone in the morning, and in the evening, when people buy, there is nothing left.
+Morning: 1200!
+Noon: 0
+Evening: 0
+-- With pacing. Compare what is spent with what **should** be spent by now. Ahead of plan: take part in fewer auctions. Behind: in more.
+Morning: 300+
+Noon: 350+
+Evening: 550+
+@end
+
+With 100 ad servers you cannot ask one central counter each time. Give each server **a small part** of the budget, say enough for one minute. When it is used up, it fetches more. A server that crashes loses only its small part.
+
+Near the end you may spend a little too much. Make the parts smaller when the budget is almost gone.
+
+## 3. Count each view once
+
+Phones send events again after a bad connection. Kafka may deliver twice. Some "people" are robots.
+
+@flow From view to invoice
+p 1 0 Phone
+k 1 1 Kafka [q]
+d 1 2 Remove doubles : by event id
+rt 0 3.2 Live counters [db]
+wh 2 3.2 Event store [db]
+inv 2 4.2 Invoice
+step p>k p | Each view gets its **own id on the phone**. If it is sent again, the id is the same.
+step k>d | A stream job remembers the ids of the last hours and drops doubles.
+step d>rt | Quick path: the live counters for caps and pacing. Nearly right, right now.
+step d>wh | Safe path: all events are stored.
+step wh>inv inv+ | At night a batch job counts again, without robots and late doubles. **This** number is on the invoice.
+@end
+
+If the two numbers differ by more than about 1%, raise the alarm. It is usually a bug, not chance.
+
+> "Live counters may be slightly off, since they only guide decisions. The invoice comes from the stored events, with doubles and bots removed."
+
+Q: Frequency caps use an asynchronous counter. What is the consequence?
++ Someone may see an ad a little too often :: The counter is a moment behind. That is a fair price for speed.
+- Customers pay too much :: The invoice comes from the stored events, not from this counter.
+- The ad server becomes slower :: It becomes faster, as it does not wait.
+
+Q: Who must create the id that is used to find doubles?
++ The phone, when the ad is shown :: Then a repeated event has the same id.
+- Kafka, when the event arrives :: The repeated event would get a new number.
+- The batch job :: It could no longer tell a double from a real second view.
+
+= unique-ids | Unique ids without a central counter | 5
+~ How 1,000 servers make ids that never clash and still sort by time.
+cards: snowflake-ids
+
+? With one database, `AUTO_INCREMENT` does the job. Now you have 50 shards. Each one starts at 1, and you have 50 orders with the number 1.
+
+| Way | Good | Bad |
+| One central counter | Simple, in order | Slow, and one point of failure |
+| UUID v4 (random) | Each server alone | 128 bits, and no order |
+| **UUID v7** | Each server alone, sorted by time | 128 bits |
+| **Snowflake** | 64 bits, sorted by time | Each server needs its own number |
+
+## Why does the order matter?
+
+Database indexes are sorted. New ids that grow go to the **end**, always the same page, which is in memory. Random ids land **anywhere**, so the database must load and change pages all over the disk. With big tables, random ids make inserts clearly slower.
+
+## Snowflake: one number, three parts
+
+@cells 64 bits (one is not used)
+-- **41 bits: time** in milliseconds since a start date you choose. Enough for about 69 years. It comes first, so ids sort by time.
+Parts: time~41+ machine~10 counter~12
+-- **10 bits: machine.** 1,024 different servers. Two servers can never make the same id, even in the same millisecond.
+Parts: time~41 machine~10+ counter~12
+-- **12 bits: counter.** 4,096 ids in one millisecond, on one machine. If that is not enough, wait for the next one.
+Parts: time~41 machine~10 counter~12+
+@end
+
+No network, no waiting: about 4 million ids a second on each machine.
+
+## The two traps
+
+**The clock goes back.** NTP corrects it by 5 ms. Now you could make ids that you have already given out.
+
+@seq When the clock jumps back
+actor s Server
+actor c Clock
+s>c time? 1005 | The server makes ids at millisecond 1005.
+note c! −5 ms | The clock is corrected.
+s>c! time? 1000 | The time is now **smaller** than the last one used. Using it could give an id for the second time.
+note s wait 5 ms | So wait until the clock has passed the last value. If it is a big jump, stop and raise the alarm.
+@end
+
+**Who hands out the machine numbers?** Two servers with the same number will make doubles. Let ZooKeeper or etcd give them out, or take the number from the Kubernetes pod name in a StatefulSet.
+
+! "Sorted by time" is only **roughly** true over many machines, since their clocks differ by some milliseconds. And such ids tell outsiders when something was made and how much you sell. Use a random id in public links if that matters.
+
+> "I would use Snowflake-style ids: 64 bits, no coordination for each id, and they sort by time, which is kind to the index. I would protect against the clock going back."
+
+Q: Why are random UUIDs (v4) bad as the primary key of a big table?
++ New rows land all over the index, so inserts are slow :: Ids that grow with time always go to the end.
+- They clash too often :: A clash is practically impossible.
+- Databases cannot store them :: They can, in 16 bytes.
+
+Q: A Snowflake server sees that its clock went back by 3 ms. What should it do?
++ Wait until the clock has passed the last time used :: Then no id can come twice.
+- Carry on as normal :: It may hand out an id again.
+- Take another machine number :: Maybe that one belongs to someone else.
+
+= top-k | Trending: the top 10 of millions | 6
+~ Counting a stream, in windows, with memory that does not grow.
+cards: top-k
+
+? "Trending now": the 10 most searched words of the last hour, out of 200,000 searches a second and 50 million different words. It should be up to date to the minute.
+
+The first idea: a table with a counter for each word, and `ORDER BY count DESC LIMIT 10`. That is 200,000 updates a second, and a sort over 50 million rows each minute. No.
+
+## 1. Divide, count, combine
+
+@flow Local winners, then the final
+s 1 0 Searches [q]
+a 0 1.1 Counter 1 : A to H
+b 1 1.1 Counter 2 : I to P
+c 2 1.1 Counter 3 : Q to Z
+m 1 2.2 Combine
+r 1 3.2 Top 10 [db]
+step s>a s>b s>c | Kafka splits the searches **by word**. So all "cricket" searches go to the same counter.
+step a b c | Each one counts in memory and knows its **own** top 10.
+step a>m b>m c>m | Each minute they send only their ten best. Not 50 million numbers, but 30.
+step m>r r+ | The overall top 10 must be among these 30. Save it. Millions of users read this one small list from a cache.
+@end
+
+Why is that right? Because each word is counted in **one** place. If a word were spread over all counters, it could be 11th everywhere and still be first overall. Remember this point. Interviewers love it.
+
+## 2. "The last hour"
+
+Do not keep every search. Count in **small boxes** of one minute, and add up 60 of them. Each minute a new box comes in and the oldest goes out.
+
+@cells A sliding hour
+-- 10:59. The hour is made of 60 boxes. Here are five of them.
+cricket: 12^ 30^ 45^ 80^ 95^
+-- 11:00. A new box comes in, the oldest falls out. No need to count all over again.
+cricket: 12% 30^ 45^ 80^ 95^ 120+
+@end
+
+## 3. When even counting needs too much memory
+
+Most of the 50 million words are typed once. A **count-min sketch** gives you approximate numbers in a fixed, small space.
+
+It is a small table with a few rows. Each word is hashed to one place **in each row**, and all of these go up by 1. To read it, take the **smallest** of them. Other words may share a place, so the number can be **too high, but never too low**. For big numbers the error does not matter, and the top 10 have big numbers.
+
+Keep a small **heap** next to it with the current 10 best.
+
+## 4. Details
+
+- One word explodes ("goal!"): its counter is a **hot partition**. Count it first on several machines, then add those up.
+- Trending does not mean "most": "weather" is searched the most every day. Compare with the **usual** number for this hour.
+- Does it have to be exact? For a trending list, no. For paying artists by plays, yes. Then also do an exact count at night.
+
+> "I split by word so each word is counted in one place. Then the top 10 of every partition are enough to find the overall top 10."
+
+Q: Why must all counts of one word be in the same place, before you take local top 10s?
++ Otherwise a word could be 11th everywhere and still be first overall :: You would throw it away before adding up.
+- Otherwise Kafka loses messages :: It loses nothing. The result would be wrong.
+- To save disk space :: The reason is that the answer must be right.
+
+Q: What kind of mistake does a count-min sketch make?
++ It can count too much, never too little :: Words that share a place add to each other.
+- It can count too little :: Each word raises all of its places, so it is never below the real number.
+- It forgets rare words :: They are counted too, only less exactly.

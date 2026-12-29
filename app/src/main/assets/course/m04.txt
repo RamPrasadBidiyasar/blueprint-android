@@ -1,0 +1,314 @@
+@module Consistency
+@about What copies of data can promise you when networks and clocks misbehave.
+
+= cap | CAP, without the confusion | 5
+~ What you really choose when the network breaks, and what you choose on a normal day.
+cards: cap-theorem, pacelc
+
+? "CAP means pick two of three." You will hear this often. It is the fastest way to lose a point in an interview.
+
+You have two copies of the data, in Mumbai and Delhi. Then the cable between them is cut. Both cities still have users. What should Delhi do?
+
+@flow The cable is cut
+m 0 0 Users Mumbai
+d 2 0 Users Delhi
+ma 0 1.2 Copy A : balance 100 [db]
+da 2 1.2 Copy B : balance 100 [db]
+step m>ma d>da ma>da | A normal day. Every change is copied to the other side.
+step ma>da! m>ma | The link breaks. This is a **partition**. Someone in Mumbai takes out 100, so copy A says 0.
+step d>da! da! | A user in Delhi asks for the balance. Copy B still says 100, and it cannot check.
+step da! | **Choose consistency:** Delhi says "sorry, try later". Nobody sees a wrong number, but Delhi is down.
+step d>da da+ | **Choose availability:** Delhi answers "100". The app works, but the answer is old.
+@end
+
+That is the whole theorem. The partition is not something you pick. Cables get cut. You only pick what to do **while** it lasts.
+
+- **CP:** refuse rather than be wrong. Payments, bookings, locks.
+- **AP:** answer, and fix it later. Likes, feeds, shopping carts.
+
+## PACELC: the other 99.9% of the time
+
+Partitions are rare. But you pay for consistency every day: if each write waits for the other city, each write costs an extra round trip.
+
+So there is a longer rule. If there is a **P**artition, choose **A** or **C**. **E**lse, choose **L**atency or **C**onsistency.
+
+| System | In a partition | On a normal day |
+| DynamoDB, Cassandra (defaults) | Stays available | Prefers speed |
+| Spanner, etcd | Stays consistent | Waits to be correct |
+
+! Do not label a whole company CP or AP. One shop can have CP payments and an AP product catalogue. Decide for each kind of data.
+
+> "If the two regions cannot talk, I would rather refuse a withdrawal than allow it twice. For the profile photo, I would show the old one."
+
+Q: What does CAP say when there is no partition?
++ You can have both consistency and availability :: The choice is forced only while the network is split. The normal-day cost is latency.
+- You must still give up one :: This is the "pick two" myth.
+- You lose partition tolerance :: Partitions are events, not a feature you switch on.
+
+Q: Cinema seats, and the link between two regions is down. Which side do you pick?
++ Consistency: stop selling in the cut-off region :: Two people in one seat is worse than "try again soon".
+- Availability: sell everywhere and fix it later :: You cannot fix two people holding the same seat on opening night.
+- It makes no difference :: It decides whether you sell a seat twice.
+
+= consistency-models | How fresh is the data? | 6
+~ From "always the latest" to "eventually", and the useful steps between them.
+cards: eventual-vs-strong, session-guarantees, linearizable-vs-serializable
+
+? You refresh a page: 12 likes. You refresh again: 9 likes. Then 12. Nothing is broken. What promise was missing?
+
+A consistency model is a **promise about what a read may return**. Stronger promises are easier to program with, and slower.
+
+@cells Someone changes "A" to "B". What may readers see?
+-- **Strong** (linearizable): after the write is done, everyone sees B. It behaves like a single copy.
+Reader 1: A A B+ B+ B+
+Reader 2: A A B+ B+ B+
+-- **Eventual:** everyone sees B in the end. In between, anything goes, even B and then A again.
+Reader 1: A B A! B B+
+Reader 2: A A A B B+
+-- **Monotonic reads:** you may be behind, but you never go **back** in time.
+Reader 1: A B+ B+ B+ B+
+Reader 2: A A A B+ B+
+@end
+
+## Promises for one user
+
+Most users do not care if strangers see a change two seconds later. They care about their own screen.
+
+- **Read your own writes:** I always see my own change.
+- **Monotonic reads:** time never runs backwards for me.
+- **Consistent prefix:** I never see an answer before its question.
+
+You get these cheaply. Keep a user on the same replica, or send a version number with the request: "give me data at least as new as version 57".
+
+## Which data needs what?
+
+Ask: **what does an old answer cost?**
+
+| Old is fine | Old is harmful |
+| Likes, views | Account balance |
+| Feed, recommendations | Last item in stock |
+| Search results | Seat booking |
+| Profile photo | Is this username taken? |
+
+## Two words that sound alike
+
+- **Linearizable** is about **one item** and real time. After a write, everyone sees it.
+- **Serializable** is about **transactions** over many items. The result is as if they ran one by one.
+
+The C in CAP is linearizable. The I in ACID, at its strongest, is serializable. Having both is called strict serializability.
+
+> "Like counts can be eventually consistent. But a user must see their own like at once, so I will add read-your-own-writes for them."
+
+Q: A user changes their name, reloads, and sees the old name. Which promise is missing?
++ Read your own writes :: Their read went to a copy that did not have their change yet.
+- Serializable transactions :: There is only one simple write here.
+- Monotonic reads :: That stops a user from going back in time. They had not yet seen the new name in a read.
+
+Q: Which of these really needs strong consistency?
++ Checking that a username is free :: Two people could take it at the same moment.
+- The number of views on a video :: Nobody is hurt by a count that is a few seconds old.
+- A list of suggested friends :: It can be hours old.
+
+= quorum | Quorums: asking enough copies | 6
+~ Why R + W > N works, and where it quietly does not.
+cards: quorum, tunable-consistency, mongo-write-concern
+
+? You keep three copies. One machine is always slow or dead. How can you read the latest value without waiting for all three?
+
+Use a vote. A write waits until **W** copies confirm. A read asks **R** copies and takes the newest answer. If the two groups must **overlap**, at least one copy in your read has the latest value.
+
+@try quorum
+
+With 3 copies the usual choice is W = 2 and R = 2. One machine can die and both reads and writes go on.
+
+## In Cassandra and ScyllaDB
+
+Every write is always **sent** to all copies. The level only says how many answers to **wait for**.
+
+| Level | Waits for | Use it when |
+| ONE | 1 copy | Speed matters more than freshness |
+| QUORUM | A majority of all copies | You need overlap everywhere |
+| LOCAL_QUORUM | A majority in this data centre | The usual choice with two regions |
+
+`LOCAL_QUORUM` avoids a trip to the other region on each request. The other region is then a moment behind.
+
+MongoDB has the same idea under another name. With `w: majority` a write survives the loss of the leader. With `w: 1` it can be undone when a new leader takes over.
+
+## Where it is weaker than it looks
+
+R + W > N does **not** give you a perfect single copy:
+
+- Two writes at the same moment: the one with the later **clock** wins, and the other one disappears.
+- A write that reached one copy and then "failed" is still there. A later read may find it.
+- With a *sloppy* quorum, votes may come from stand-in machines, and the overlap is gone.
+
+! A quorum read shows you a recent value. It does not make "read, change, write" safe. For "only if it is still free" you need a compare-and-set.
+
+> "With three copies I will use LOCAL_QUORUM for reads and writes. They overlap, and we can lose one node without noticing."
+
+Q: N = 3, W = 1. What R do you need to be sure the read overlaps the write?
++ 3 :: R + W must be more than 3, so R must be 3.
+- 2 :: 1 + 2 = 3, which is not more than 3. The read could miss the one copy that has it.
+- 1 :: You could easily ask a copy that has not heard about the write.
+
+Q: In Cassandra, what changes when you write with ONE and not QUORUM?
++ How many confirmations you wait for :: The write is still sent to all copies.
+- How many copies are stored :: That is the replication factor.
+- Which node stores the data :: That comes from the partition key.
+
+= consensus | Agreeing on one leader | 6
+~ Majority votes, Raft in plain words, and the leader who will not step down.
+cards: consensus, split-brain
+
+? Five servers must agree on who is the boss. Machines crash, and messages arrive late or never. How can they never, ever choose two?
+
+The answer is a **majority**. In a group of 5, a majority is 3. Two different groups of 3 always share at least one server, and that server will not vote twice.
+
+This is the heart of **Raft** and **Paxos**. Here is Raft in six steps.
+
+@flow Raft elects a leader
+a 1 0 Server A
+b 0 0.9 Server B
+c 2 0.9 Server C
+d 0.45 2 Server D
+e 1.55 2 Server E
+step a+ a>b a>c a>d a>e | A is the leader for **term 1**. It sends a heartbeat all the time: "I am still here."
+step a! | A goes silent. Each other server waits a random time before it acts.
+step b>c b>d b>e | B wakes up first. It starts **term 2** and asks for votes.
+step b+ c>b d>b | C and D say yes. With its own vote, B has 3 of 5. B is the leader.
+step a>b! b+ | A comes back and still thinks it is the boss. Its messages say term 1. Everyone is in term 2, so they ignore it, and A steps down.
+step b>a b>c b>d b+ | Every change goes through B. It counts as done when a **majority** has saved it.
+@end
+
+## How many servers?
+
+| Servers | Majority | Can lose |
+| 3 | 2 | 1 |
+| 4 | 3 | 1 |
+| 5 | 3 | 2 |
+
+Four servers are no safer than three. That is why you always see odd numbers.
+
+Every decision costs a round trip to a majority. So use consensus for **small, important** things: who is the leader, configuration, who owns which shard. Not for every click. You rarely build it yourself. You use etcd, ZooKeeper, or Kafka's built-in KRaft.
+
+## Split-brain
+
+The dangerous case: the old leader was only cut off, not dead. Now two machines accept writes.
+
+- A **lease** is leadership with an end time. "You are the leader for 10 seconds." If it cannot renew, it must stop.
+- A **fencing token** is a number that grows with every new leader. The storage refuses writes that carry an old number, so a sleepy old leader cannot do harm.
+
+> "I would not invent my own leader election. I would use etcd, with a lease, and pass its increasing number to the storage as a fencing token."
+
+Q: A 5-node cluster is split into groups of 3 and 2. What happens?
++ The group of 3 goes on and the group of 2 stops :: Only the group of 3 can reach a majority.
+- Both continue and merge later :: That is split-brain, the thing majorities prevent.
+- Both stop :: Three of five is enough to go on.
+
+Q: You have 3 nodes and add a fourth. How many can you now lose?
++ Still only one :: The majority of 4 is 3, so you can lose one.
+- Two :: With two left there is no majority of 3. You need 5 nodes for that.
+- None :: You can still lose one.
+
+= time-order | Clocks lie | 5
+~ Why "the latest one wins" can throw away the latest one.
+cards: clocks, lww-timestamps
+
+? Priya edits a document at 10:00:05. Amit edits it one second **later**, but his server's clock is two seconds slow. The system keeps "the latest". Whose edit survives?
+
+Every machine has its own clock, and each drifts a little. A service called NTP corrects them, which can make time **jump**, even backwards. Between two servers, a difference of some milliseconds is normal and seconds are possible.
+
+@seq Last write wins, and the wrong one wins
+actor p Priya
+actor s Store
+actor m Amit
+note m! clock 2 s slow | Amit's server runs two seconds behind. Nobody knows.
+p>s edit @ 10:00:05 | Priya saves. Her write is stamped 10:00:05.
+m>s! edit @ 10:00:04 | One second later Amit saves. His slow clock stamps it 10:00:04.
+note s! keeps 10:00:05 | The store compares the stamps and keeps Priya's. Amit's edit was newer, and it is gone. **No error, no log.**
+@end
+
+This rule is called **last write wins**. Cassandra and ScyllaDB use it for every cell.
+
+## Order without clocks
+
+Often you do not need the time. You need to know **what happened before what**.
+
+- **Lamport clock:** a simple counter. Add one for each event, and send it with each message. The receiver jumps ahead if the number it gets is higher. If one event caused another, its number is smaller.
+- **Vector clock:** one counter for each machine. It can also tell you that two edits were made **at the same time, without knowing of each other**. Then you can merge them, or ask the user.
+- **Hybrid clock:** real time plus a counter. Looks like a timestamp and still keeps the order. CockroachDB uses this.
+
+## In practice
+
+- Let **one place** give the order: a database sequence, a Kafka partition, a version column.
+- When two writers may touch the same cell, use compare-and-set ("change it only if the version is still 7").
+- Use wall-clock time for showing to people, not for choosing a winner.
+
+! To measure how long something took in Java, use `System.nanoTime()`. `currentTimeMillis()` can jump when the clock is corrected, and give you a negative duration.
+
+> "I will not order these by timestamp, since the servers' clocks differ. All events of one order go to the same Kafka partition, so the offset is the order."
+
+Q: Cassandra gets two writes to the same cell. Which one stays?
++ The one with the higher timestamp :: Even if it is the older one in real life, because of a wrong clock.
+- The one that arrived last :: Arrival order does not matter, only the stamp.
+- Both, and the app picks :: That is how systems with vector clocks can work. Cassandra keeps one.
+
+Q: What can a vector clock tell you that a Lamport clock cannot?
++ That two changes were made without knowing of each other :: It keeps one counter for each machine, so it can see real conflicts.
+- The exact time of an event :: Neither one knows real time.
+- Which machine is fastest :: They only track order.
+
+= distributed-locks | Locks across machines | 5
+~ Why a lock with a timeout is not enough when money is involved.
+cards: distributed-lock-fencing
+
+? Only one server may send the monthly invoices. You take a lock in Redis with a 30 second timeout. In testing it is perfect. In March, some customers are billed twice.
+
+The lock needs a timeout. Without one, a crashed server would hold it forever. But the timeout brings a new problem: the owner can be **paused**, not dead.
+
+@seq The lock that expired
+actor a Server A
+actor l Lock
+actor s Storage
+actor b Server B
+a>l lock 30 s | Server A takes the lock for 30 seconds.
+note a! paused 40 s | Then A freezes: a long garbage collection, or the machine is overloaded. It does not know that time is passing.
+b>l lock 30 s | The lock expires. Server B takes it, which is correct.
+b>s write | B does the work.
+a>s! write | A wakes up. It still believes it has the lock, and does the work **again**.
+@end
+
+A cannot protect itself by checking the lock first. It can freeze right after the check.
+
+## The fix: let the storage decide
+
+Each time the lock is given, it comes with a higher number: 33, then 34. This is a **fencing token**. The writer sends it along, and the storage remembers the highest number it has seen.
+
+@cells Storage with a fencing token
+-- B writes with token 34. The storage remembers 34.
+Incoming: 34+
+Highest seen: 34
+-- A wakes up and writes with token 33. That is lower than 34, so it is refused.
+Incoming: 33!
+Highest seen: 34
+@end
+
+## First ask: do I need a lock?
+
+| Why you want it | What to use |
+| To save work (do not resize the same photo twice) | A Redis lock is fine. Doing it twice is only a waste. |
+| To be correct (never bill twice) | Let the database decide: a unique constraint or a version check |
+
+For the invoices: a table with a unique key on (customer, month). The second insert fails, and no lock is needed.
+
+> "I would avoid the lock. If each invoice has a unique key of customer and month, running the job twice does no harm."
+
+Q: Why does a longer lock timeout not solve the problem?
++ A pause can always be longer than the timeout :: And a crashed owner would block everyone for longer.
+- It does solve it :: It makes it rarer. With money, rare is not enough.
+- Redis does not allow long timeouts :: It does.
+
+Q: What must check the fencing token?
++ The storage that receives the write :: It is the only place that can stop a late writer.
+- The lock service :: It already gave the lock to someone else and does not see the write.
+- The client, just before writing :: It can freeze between the check and the write.

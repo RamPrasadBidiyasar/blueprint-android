@@ -1,0 +1,213 @@
+@module Security and Auth
+@about Who are you, what may you do, and the mistakes that show up in the news.
+
+= authn-authz | Who are you, and may you? | 5
+~ Two different checks, the most common API hole, and storing passwords.
+cards: authn-authz, bola-idor, password-storage
+
+? You are logged in and open `/orders/1001`, your own order. You change it to `/orders/1002`. You see a stranger's address and phone number. The login worked perfectly.
+
+- **Authentication:** who are you? (Login.)
+- **Authorization:** may you do **this**, to **this thing**?
+
+The app above did the first and forgot the second.
+
+@flow The check that was missing
+u 1 0 User 7
+g 1 1 Gateway
+o 1 2 Order service
+db 1 3 Orders [db]
+step u>g g+ | The gateway checks the token: this really is user 7. **Authentication** is done.
+step g>o | The order service gets the request: "give me order 1002".
+step o>db! db! | It loads the order by id and sends it back. Nobody asked **whose** order it is.
+step o>db db+ | **Fix:** put the owner in the query: `WHERE id = 1002 AND user_id = 7`. Nothing is found, so the answer is 404.
+@end
+
+This hole is called **BOLA** (or IDOR), and it is number one on the OWASP list for APIs. It is so common because everything looks fine: the user is logged in and the code works.
+
+- Check at **every** request, on the server. Hiding a button protects nothing.
+- Random ids (UUIDs) make guessing harder. They are no replacement for the check.
+
+Rules can be based on roles ("support may read orders"), called RBAC, or on facts ("only orders of your own city"), called ABAC. Many systems use both, plus the owner check.
+
+## Storing passwords
+
+Assume that your database will be stolen one day. What will the thief have?
+
+| Stored as | Result |
+| Plain text | All accounts are open |
+| SHA-256 | Billions of guesses a second |
+| **Argon2id** with a salt | A few guesses a second |
+
+A good password hash is **slow on purpose** and needs much memory. The **salt** is a random value for each user, so two people with the same password get different hashes.
+
+Today: Argon2id. Then scrypt. bcrypt is still fine in older systems. Also limit login attempts, and offer a second factor.
+
+> "The gateway checks who you are. Each service checks that this object belongs to you, inside the query itself."
+
+Q: A logged-in user changes an id in the URL and sees someone else's invoice. What is missing?
++ An authorization check on that invoice :: The user is known. Nobody checked whether the invoice is theirs.
+- Authentication :: The login works. The user is really who they say.
+- HTTPS :: Encryption does not decide who may see what.
+
+Q: Why is SHA-256 a bad choice for passwords?
++ It is too fast, so a thief can try billions of guesses :: Password hashes must be slow and need memory.
+- It can be reversed :: It cannot be reversed. It can be guessed.
+- It is too short :: Length is not the problem. Speed is.
+
+= tokens | Sessions, JWTs and cookies | 7
+~ Where the login lives, how to cancel it, and how a browser can be tricked.
+cards: jwt, jwt-vs-opaque, token-storage, csrf-cors
+
+? An employee leaves at 5 p.m. You delete the account. At 8 p.m. they can still download customer data. Their token says it is valid until midnight.
+
+After login, the client gets a token and shows it with each request. There are two kinds.
+
+| | Opaque token | JWT |
+| What it is | A random string | A signed note with facts inside |
+| How to check | Ask the auth store each time | Check the signature yourself |
+| Speed | One more trip | No trip |
+| Cancel it now? | Yes, delete it | **No**, it is valid until it expires |
+
+@seq Short token, long token
+actor c Client
+actor a Auth
+actor s API
+c>a login | The user logs in.
+a>c access + refresh | They get two tokens: an **access token** (a JWT, valid 10 minutes) and a **refresh token** (valid for weeks, saved at Auth).
+c>s access token | The API checks the signature by itself. No call to Auth, so it is fast.
+c>s! expired | After 10 minutes the API says no.
+c>a refresh token | The client asks for a new one. **Here** Auth can check whether the account still exists.
+a>c! refused | The employee is gone, so there is no new token. The damage is limited to 10 minutes.
+@end
+
+## Checking a JWT properly
+
+- The signature **and** the algorithm. Never accept `alg: none`.
+- The expiry date, who issued it, and for whom (audience).
+- It is **signed, not encrypted**. Anyone can read what is inside. Put no secrets in it.
+
+## Where does a web page keep it?
+
+If a bad script gets into your page (XSS), it can read everything in `localStorage`. A cookie with `HttpOnly` cannot be read by any script. So prefer cookies with `HttpOnly`, `Secure` and `SameSite`.
+
+But browsers send cookies **by themselves**. This opens another door:
+
+- **CSRF:** a bad site makes your browser send a request to your bank. Your cookie goes along. `SameSite` cookies and a CSRF token stop it.
+- **CORS** is something else. It decides which **other sites** may read your answers in a browser. It does not stop an attacker with curl, and is not a replacement for a login check.
+
+> "Short-lived JWTs for speed, and a refresh token I can cancel. So a stolen or old token works for ten minutes at most."
+
+Q: You must be able to log a user out everywhere, this very second. What fits?
++ Opaque tokens, checked in a store with each request :: Delete it there and it is dead at once.
+- A JWT that is valid for 24 hours :: It stays valid until it expires.
+- A longer signing key :: This makes forging harder, not cancelling.
+
+Q: What can everyone do with a JWT they find?
++ Read what is inside :: It is encoded and signed, not encrypted.
+- Change the user id inside :: Then the signature no longer fits.
+- Nothing at all :: The content is readable, and the token works until it expires.
+
+= oauth-mtls | OAuth and service-to-service trust | 6
+~ "Login with Google" step by step, and how two services prove who they are.
+cards: oauth-flows, mtls
+
+? A photo-printing site wants your Google Photos. It asks for your Google **password**. You should run away. But how can it get the photos without it?
+
+With **OAuth 2**. You tell Google: "this site may read my photos, and nothing else". The site gets a limited token and never sees the password.
+
+@seq Authorization code with PKCE
+actor a App
+actor b Browser
+actor g Google
+note a secret + hash | The app makes a random secret and keeps it. It makes a hash of it too. This trick is called **PKCE**.
+a>b login + hash | It sends you to Google, along with the hash.
+b>g I allow this | You log in **at Google** and say yes. The app does not see any of this.
+g>b code | Google sends you back to the app with a short-lived **code** in the URL.
+a>g code + secret | The app swaps the code for a token, and shows the secret.
+g>a token | Google checks that the secret fits the hash. If someone stole the code, they do not have the secret.
+@end
+
+| Who is calling? | Flow |
+| A person, in a web or mobile app | Authorization code **with PKCE** |
+| A service, no person | Client credentials |
+| Old ones: implicit, password | Do not use them any more |
+
+OAuth is about **permission**. For "who is this person?" there is a layer on top called **OpenID Connect**, which adds an id token. "Login with Google" is OpenID Connect.
+
+## Services among themselves
+
+In normal TLS only the **server** shows a certificate. With **mutual TLS (mTLS)** both do. The payment service then knows that it really is the order service calling, and not somebody who got into the network.
+
+This is the idea of **zero trust**: being inside the network proves nothing.
+
+The hard part is the certificates. Each service needs one, and they must be renewed all the time. Usually a **service mesh** such as Istio does this for you.
+
+> "Users log in with the authorization code flow and PKCE. Between services I use mTLS, so each call has a proven identity."
+
+Q: What does PKCE protect against?
++ Someone who steals the code from the redirect :: Without the secret the code is worthless.
+- A weak user password :: That is the login page's job.
+- A stolen access token :: PKCE helps only while the code is being swapped.
+
+Q: A nightly job calls another service, with no user involved. Which flow?
++ Client credentials :: The service logs in as itself.
+- Authorization code with PKCE :: There is no person to click "allow".
+- Password grant :: It is outdated and should not be used.
+
+= common-attacks | Attacks you must name | 5
+~ Injection, SSRF, leaked keys and vulnerable libraries.
+cards: injection, secrets, supply-chain
+
+? A user types their name as `x' OR '1'='1`. Your login lets them in as the first user in the table, which is the admin.
+
+Nearly all of these have the same root: **you treated data as if it was code, or trusted something from outside**.
+
+## Injection
+
+```
+"SELECT * FROM users WHERE name='" + name + "'"
+```
+
+The input becomes part of the command. Never build commands by gluing strings. Use **parameters**: the database then gets the command and the data separately.
+
+## SSRF: your server as a messenger
+
+@flow "Import a picture from this URL"
+h 0 0 Attacker
+s 1 1 Your server
+w 2 0 Internet
+m 1 2 Metadata service : 169.254.169.254
+step s>w | Your app offers to load a picture from any URL. Harmless.
+step h>s! | The attacker gives a URL that points **inside** your network.
+step s>m! m! | Your server may go there, the attacker may not. On a cloud machine this address can hand out **access keys**.
+step s+ | **Fix:** allow only known hosts, block internal addresses, also after a redirect, and let the server reach only what it needs.
+@end
+
+## Secrets
+
+- Not in the code, not in Git, not in the Docker image, not in the logs.
+- In Git by mistake? It is **burned**, even if you delete the commit. Change it at once.
+- Use a secrets manager, and give each service its **own** key with few rights. Then one leak opens one door.
+- Practise changing keys. If it takes a week, you will not do it when it matters.
+
+## Other people's code
+
+Your app is perhaps 5% your code and 95% libraries. When **Log4Shell** came out in 2021, the worst question was: "Do we use it? Where?"
+
+- Keep a list of everything you ship (an **SBOM**).
+- Let the build check for known holes.
+- Update often and in small steps, so an urgent update is not an adventure.
+- Use small images and block outgoing traffic you do not need. An attacker can then do less.
+
+> "Parameters for all queries, an allow-list for URLs the server fetches, and each service has its own key with only the rights it needs."
+
+Q: What really stops SQL injection?
++ Parameterised queries :: The input can never become part of the command.
+- Removing quotes from the input :: There are other ways in, and O'Brien cannot sign up.
+- HTTPS :: It protects the trip, not what you do with the data.
+
+Q: A key was pushed to a public repository, and you deleted the commit after two minutes. What now?
++ Change the key immediately :: Bots find keys within minutes, and the history may be copied.
+- Nothing, it is deleted :: It may already be copied.
+- Make the repository private :: Whoever has the key still has it.

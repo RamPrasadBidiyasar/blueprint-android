@@ -1,0 +1,80 @@
+@topic Classic Designs
+@about Short design sketches for well-known interview systems, including ad tech and streaming.
+
+ID: url-shortener
+Q: Sketch a URL shortener.
+A: **API:** create(longUrl) returns a short code; GET /code returns a 301 or 302 redirect. Reads far outnumber writes.
+A: **Code:** a counter or ID generator encoded in base62 (no collisions), or a random code with a uniqueness check.
+A: **Store:** key-value (code to URL), with a cache for hot links. Use 302 if you need to count clicks; 301 lets browsers cache.
+
+ID: news-feed
+Q: How would you design a news feed and its fan-out?
+A: **Fan-out on write:** push each new post into followers' precomputed feeds. Fast reads, heavy writes.
+A: **Fan-out on read:** build the feed when asked by merging followed users' posts. Cheap writes, slow reads.
+A: **Hybrid:** push for normal users, pull for celebrities with millions of followers, then merge at read time.
+
+ID: chat-system
+Q: What are the key parts of a chat system?
+A: Persistent connections (WebSocket) to gateway servers, and a presence/routing layer that knows which server holds each user.
+A: Order messages per conversation with a sequence number; store them durably and deliver with acknowledgements, retrying for offline users via push.
+A: Group chats need fan-out; large channels need batching and rate limits.
+
+ID: ad-serving
+Q: Outline the request path of an ad server with a tight latency budget.
+A: A request has roughly 100 ms in total, so each step gets a few milliseconds: fetch the user profile from a low-latency key-value store (such as Aerospike), filter eligible campaigns, rank, respond.
+A: Campaign data is cached in memory and refreshed in the background. Frequency caps and budget pacing use fast counters and may be slightly approximate.
+A: Impressions and clicks are logged asynchronously to Kafka for billing and analytics, never on the response path.
+
+ID: header-bidding
+Q: How do header bidding and a real-time auction work, and where do timeouts matter?
+A: **Client-side (Prebid.js)** runs the auction in the page with a timeout; **server-side** sends OpenRTB requests to bidders from one server, with a `tmax` deadline in the request.
+A: Use bids that arrive in time and ignore the rest; a slow bidder must not delay the page. A practical `tmax` is about 80 to 120 ms.
+A: Most exchanges now use **first-price** auctions, so bidders shade their bids; apply floors and skip bidders that keep timing out.
+
+ID: notification-system
+Q: Design a notification system (push, SMS, email).
+A: An API accepts events; a queue decouples producers from **channel workers**. Look up templates and user preferences, then send.
+A: Deduplicate with an idempotency key, retry with backoff, and respect provider rate limits per channel.
+A: Track delivery status, support quiet hours and unsubscribes, and keep a dead-letter queue for permanent failures.
+
+ID: video-streaming
+Q: How does an OTT or live video streaming service deliver video at scale?
+A: Video is encoded into several bitrates and cut into short segments (HLS or DASH), listed in a manifest. The player picks a bitrate to match bandwidth (adaptive streaming).
+A: Segments are served from a **CDN** at the edge, so origin load stays small.
+A: A control plane handles auth, entitlements and playback sessions; keep it separate from the media path so a login spike does not break playback.
+
+ID: frequency-capping
+Q: How would you implement per-user frequency capping for ads at high QPS?
+A: Keep a counter per (user, campaign) with a TTL in a low-latency store such as Aerospike or Redis; check it before returning candidates.
+A: Update asynchronously from impression events, accepting slight over-delivery.
+A: Partition by user id so one user's counters live on one node.
+
+ID: budget-pacing
+Q: How does budget pacing work in an ad server?
+A: Spread a campaign's daily budget across the day so it does not exhaust in the first hour.
+A: Each server tracks local spend and syncs with a central counter periodically, throttling a campaign when its target rate is exceeded.
+A: Perfect accuracy is impossible at scale; accept small overspend and reconcile in billing.
+
+ID: impression-dedup
+Q: How do you count impressions and clicks accurately for billing?
+A: Log events to Kafka with a unique event id; dedupe in a stream processor (keyed state with a TTL) or at the sink with idempotent upserts.
+A: Filter bot and duplicate clicks and reconcile with a batch job.
+A: Keep the real-time counter approximate and the billing ledger authoritative.
+
+ID: concurrent-stream-limit
+Q: How would you enforce a limit of N concurrent streams per account in an IPTV/OTT service?
+A: Playback sessions register in a fast store (Redis or Aerospike) keyed by account, with a heartbeat and TTL.
+A: Start-play checks the count atomically (Lua or a conditional write); expired sessions free their slot.
+A: Decide what happens if the store is down: fail open for UX or closed for licensing.
+
+ID: snowflake-ids
+Q: How do you generate unique IDs across many servers?
+A: **Snowflake-style:** timestamp bits plus worker id plus sequence in a 64-bit number; roughly time-ordered, no coordination per ID.
+A: A clock going backwards is the risk: refuse to issue IDs until the clock catches up.
+A: UUIDv4 is simpler but random, so it hurts B-tree index locality; UUIDv7 is time-ordered.
+
+ID: top-k
+Q: How do you compute top-K trending items at scale?
+A: Count per key in a stream processor over time windows, keep a local top-K per partition, then merge.
+A: For huge key spaces use approximate structures such as a **count-min sketch** plus a heap.
+A: Accept small error in exchange for bounded memory.

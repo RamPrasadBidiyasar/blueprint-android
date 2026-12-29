@@ -1,0 +1,301 @@
+@module JVM and Concurrency
+@about What happens inside your Java service when the load goes up.
+
+= pools | Thread pools and connection pools | 6
+~ Why more threads can make it slower, and the pool you did not know you use.
+cards: thread-pool-sizing, connection-pool, completablefuture-pool
+
+? The service is slow, so someone raises the database pool from 10 to 200. It becomes **slower**. How is that possible?
+
+A database with 8 cores can really work on about 8 queries at a time, a few more while some wait for the disk. The other 190 only fight for CPU, memory and locks. A short line **outside** the database is better than a crowd inside it.
+
+## How big?
+
+| Pool | Start with |
+| Threads that calculate | Number of cores |
+| Threads that wait (HTTP, DB) | cores × (1 + wait time / work time) |
+| Database connections | cores of the database × 2, plus a little |
+
+Example: 8 cores, each task waits 90 ms and works 10 ms: 8 × (1 + 9) = 80 threads.
+
+! The database number is for **all your servers together**. With 20 servers and 10 connections each, the database sees 200.
+
+If threads wait for a connection, do not enlarge the pool first. Look for the slow query, or the transaction that stays open too long.
+
+## The queue in front of the pool
+
+@flow What happens to task 1,001
+t 1 0 New tasks
+q 1 1 Queue [q]
+p 1 2 Threads
+no 2 1 Rejected
+step t>q q>p | All threads are busy, so new tasks wait in the queue. Fine for a short peak.
+step t>q! q! | An **unbounded** queue takes everything. It grows to a million tasks, the memory is full, and the service dies. `Executors.newFixedThreadPool` has exactly this queue!
+step t>no q+ | A **bounded** queue says no when it is full. The caller gets an error at once and can react.
+@end
+
+```
+new ThreadPoolExecutor(20, 20, 0, SECONDS,
+  new ArrayBlockingQueue<>(100),
+  new ThreadPoolExecutor.AbortPolicy());
+```
+
+## The pool you did not know about
+
+`CompletableFuture.supplyAsync(...)` without a second argument uses the **common pool**. It has about as many threads as you have cores, and the whole JVM shares it, including parallel streams.
+
+Put a slow HTTP call in there, and parts of your app that have nothing to do with it stand still. Always pass your own executor, and add `orTimeout(...)`.
+
+> "I size the pool with wait time over work time, use a bounded queue, and keep the database pool small, since the sum over all instances counts."
+
+Q: 4 cores, and tasks wait 80 ms and work 20 ms. About how many threads?
++ 20 :: 4 × (1 + 80/20) = 4 × 5 = 20.
+- 4 :: That is right for pure calculating. These tasks mostly wait.
+- 400 :: You would pay for a lot of threads that only wait.
+
+Q: Why is an unbounded queue dangerous?
++ It hides overload until the memory is full :: And all tasks in it get old while they wait.
+- It is slower than a bounded one :: Speed is nearly the same.
+- It loses tasks :: It keeps all of them. That is the problem.
+
+= jvm-memory | Garbage collection and memory | 6
+~ Pauses, leaks, and the container that dies with free heap.
+cards: gc-basics, memory-leaks, container-memory
+
+? The container has 2 GB, and the heap is limited to 2 GB. It gets killed every night. The heap graph never goes above 1.4 GB.
+
+## Garbage collection in one minute
+
+Java creates many objects, and most of them die young. The garbage collector finds the dead ones and frees the space. For parts of this it must stop **all threads**. That pause hits every request that is running, so you see it in the p99.
+
+| | G1 (default) | ZGC |
+| Pauses | Often tens of ms, more with a big heap | Usually below 1 ms |
+| Costs | A good balance | Some more CPU and memory |
+| Good for | Most services | Big heaps, strict latency |
+
+Since JDK 23, ZGC is generational by default. Before you switch collectors, **create less garbage**. That helps with any of them.
+
+## The leak
+
+Java has a garbage collector and still leaks. An object that is **still reachable** is never removed, even if nobody needs it.
+
+@cells Memory after each collection
+-- Healthy. After each collection it goes back to the same level.
+Used after GC (MB): 400+ 410+ 395+ 405+ 400+
+-- A leak. The level after each collection goes up and up, until `OutOfMemoryError`.
+Used after GC (MB): 400 620 850! 1100! 1400!
+@end
+
+The usual suspects:
+
+- A `static` map used as a cache, with no limit.
+- Listeners that are registered and never removed.
+- `ThreadLocal` in a thread pool: the thread lives on, so the value does too.
+
+Take a heap dump (`jcmd <pid> GC.heap_dump file`) and open it in Eclipse MAT. It shows who holds on to all that memory.
+
+## Killed with free heap
+
+The heap is only **one part** of what the JVM uses.
+
+@bars One JVM, more than a heap
+Heap | 1400 | 1,400 MB
+Metaspace (classes) | 180 | 180 MB
+Threads (300 × 1 MB, at most) | 300 | 300 MB
+Direct buffers, code, GC | 250 | 250 MB
+@end
+
+Together 2,130 MB. The limit was 2,048. Linux kills the process, and you see no Java error at all, only **OOMKilled**.
+
+So leave room: `-XX:MaxRAMPercentage=70`, for example. With Native Memory Tracking you can see where the rest goes.
+
+> "I would set the heap to about 70% of the container, because threads, metaspace and buffers need memory too."
+
+Q: A pod is OOMKilled, but there is no OutOfMemoryError in the log. What happened?
++ The whole process used more than the container's limit :: The kernel killed it from outside. Java had no chance to say anything.
+- The heap was full :: Then you would see an OutOfMemoryError.
+- The garbage collector crashed :: You would find a JVM crash file.
+
+Q: What is the clearest sign of a memory leak?
++ The memory used after each GC keeps rising :: What stays after a collection is still held by somebody.
+- Memory goes up between collections :: This is normal, it is what garbage looks like.
+- The GC runs often :: It can mean many short-lived objects. That is not a leak.
+
+= locks | Locks, visibility and atomic updates | 6
+~ Why a counter loses numbers, what volatile does, and how two threads block each other.
+cards: volatile-sync-atomic, concurrenthashmap, deadlock
+
+? Two threads each add 1 to a counter, a million times. You expect 2,000,000. You get 1,374,502, and a different number each time.
+
+`count++` looks like one step. It is three: read, add, write.
+
+@seq Where the numbers go
+actor a Thread A
+actor m count
+actor b Thread B
+a>m read 5 | Thread A reads 5.
+b>m read 5 | Thread B also reads 5, before A has written.
+a>m write 6 | A writes 6.
+b>m! write 6 | B writes 6 too. Two additions, but the counter went up by one.
+@end
+
+## Three tools
+
+| Tool | What it gives you | Use it for |
+| `volatile` | Others **see** the new value | A stop flag |
+| `AtomicLong`, `LongAdder` | One safe change to one variable | Counters |
+| `synchronized`, `Lock` | One thread at a time in a block | Several variables that belong together |
+
+The trap: `volatile` does **not** make `count++` safe. Everybody sees the newest value, but between read and write there is still a gap.
+
+Why is `volatile` needed at all? Without it, a thread may keep working with an old copy. A loop `while (!stop)` can then run forever, even though another thread has set `stop = true`.
+
+## ConcurrentHashMap
+
+Each call is safe. **Two calls in a row are not.**
+
+```
+// wrong: another thread can come in between
+if (!map.containsKey(k)) map.put(k, load(k));
+
+// right: one step
+map.computeIfAbsent(k, this::load);
+```
+
+Keep the function short. It can block other threads that need a nearby key.
+
+## Deadlock
+
+@flow Two transfers, opposite order
+a 0 0 Thread A
+b 2 0 Thread B
+x 0 1.4 Account 1
+y 2 1.4 Account 2
+step a>x x+ | A moves money from 1 to 2. It locks account 1.
+step b>y y+ | B moves money from 2 to 1. It locks account 2.
+step a>y! b>x! | Now A wants account 2 and B wants account 1. Both wait. **Forever.**
+step a>x a>y y+ x+ | **Fix:** always lock in the same order, for example the smaller account number first. Then B has to wait at account 1, and A can finish.
+@end
+
+How do you find one? Take a thread dump (`jcmd <pid> Thread.print`). At the bottom it says "Found one Java-level deadlock".
+
+> "For the counter I would use LongAdder. For a transfer I lock both accounts in the order of their ids, so no deadlock can happen."
+
+Q: Is count++ safe if count is volatile?
++ No, another thread can come in between read and write :: volatile is about seeing values, not about doing three steps as one.
+- Yes, volatile makes it atomic :: Only a single read or a single write is atomic.
+- Only with two threads :: Two are enough to lose updates.
+
+Q: How do you reliably avoid deadlocks with two locks?
++ Always take them in the same order :: Then there can be no circle of threads waiting for each other.
+- Use volatile :: It has nothing to do with locking.
+- Use more threads :: More threads only make it more likely.
+
+= virtual-threads | Virtual threads | 5
+~ Cheap waiting for everyone, and what they do not fix.
+cards: virtual-threads
+
+? Your service uses 200 threads, and each of them spends 95% of its time waiting for a database or another service. At 201 requests at once, number 201 has to wait, while the CPU is at 5%.
+
+A normal Java thread is an operating system thread. It costs up to 1 MB of stack, so you have a few hundred or thousand. While it waits, it is blocked and can do nothing else.
+
+A **virtual thread** (since Java 21) is managed by the JVM. While it waits, it is put aside, and the real thread does other work.
+
+@flow Two real threads, many virtual ones
+v1 0 0 Request 1
+v2 1 0 Request 2
+v3 2 0 Request 3
+c1 0.4 1.3 Real thread 1
+c2 1.6 1.3 Real thread 2
+db 1 2.6 Database [db]
+link c2>db
+step v1>c1 v2>c2 | Requests 1 and 2 are running on the two real threads. Request 3 waits.
+step v1 c1>db | Request 1 asks the database. It must now wait 20 ms. The JVM **takes it off** the real thread.
+step v3>c1 c1+ | Right away request 3 uses that real thread. Nothing stands idle.
+step db>c1 v1 | When the answer is there, request 1 continues on any real thread that is free.
+@end
+
+The nice part: you write simple, normal code that waits. No callbacks, no reactive chains.
+
+```
+try (var pool =
+    Executors.newVirtualThreadPerTaskExecutor()) {
+  pool.submit(() -> callOtherService());
+}
+```
+
+## What they do not fix
+
+- **Calculating.** If the work needs CPU, you still have only your 8 cores.
+- **The database.** It still takes 20 connections. Now 10,000 threads can line up for them. Use a **semaphore** to limit how many go at once. Do not pool virtual threads, create a new one for each task.
+- **Big ThreadLocals.** With a million threads, each holding a copy, the memory is gone.
+
+## Pinning
+
+In Java 21 to 23, a virtual thread that waits inside a `synchronized` block **holds on** to the real thread. With enough of them everything stands still. Use `ReentrantLock` there. Since **Java 24** this is solved for `synchronized`. It still happens in native code.
+
+> "We mostly wait for other services, so virtual threads fit. I would still limit the calls to the database with a semaphore, because its connections are the real limit."
+
+Q: Your service converts videos and the CPU is at 100%. Do virtual threads help?
++ No, they help with waiting, not with calculating :: The cores are the limit.
+- Yes, they make everything faster :: They are not faster. You can just have more of them waiting.
+- Yes, but only in Java 24 :: Java 24 fixed pinning. It did not add CPU.
+
+Q: You change to virtual threads and the database falls over. Why?
++ The thread pool used to limit the number of queries, and now nothing does :: Put in a limit yourself, with a semaphore or the connection pool.
+- Virtual threads open more connections each :: One each, as before. There are just many more threads.
+- The database does not support virtual threads :: It cannot tell the difference.
+
+= framework-traps | Spring and Kafka traps | 5
+~ The @Transactional that does nothing, and the consumer that must not be shared.
+cards: transactional-proxy, kafkaconsumer-thread-safety
+
+? You put `@Transactional` on the method. An error is thrown in the middle, and half of the data is saved anyway. Where did the transaction go?
+
+Spring does not change your class. It puts a **wrapper** (a proxy) around it. The wrapper opens the transaction, calls your method, then commits or rolls back.
+
+@flow Calls that miss the wrapper
+c 1 0 Controller
+p 1 1 Spring proxy : opens the txn
+m 0 2.2 placeOrder()
+s 2 2.2 saveOrder() : @Transactional
+step c>p p>s s+ | Called from outside: the call goes through the proxy. The transaction is opened. All good.
+step c>p p>m | Now the controller calls `placeOrder()`, which has no annotation. No transaction.
+step m>s! s! | `placeOrder()` calls `this.saveOrder()`. It is a direct call inside the same object. It goes **past** the proxy, and the annotation does nothing.
+@end
+
+**Fix:** put the annotation on the method that is called from outside, or move `saveOrder()` to another bean.
+
+Three more traps:
+
+- By default it rolls back only for **unchecked** exceptions. With a checked one such as `IOException`, it commits! Use `rollbackFor = Exception.class`.
+- If you catch the exception yourself, Spring does not see it and commits.
+- An HTTP call **inside** a transaction holds a database connection all that time. If the other service is slow, your pool is soon empty.
+
+## KafkaConsumer is for one thread
+
+`KafkaConsumer` is **not thread-safe**. Only `wakeup()` may be called from another thread. So: one consumer for each thread.
+
+Do you want to work in parallel? Then hand the messages to a pool, but be careful with the commit.
+
+@cells Messages handled by three workers
+-- You took messages 10 to 14. 10, 12 and 13 are finished. 11 is still running.
+Messages: 10+ 11^ 12+ 13+ 14^
+-- If you commit 14 now and crash, message 11 is **lost**. You may commit only up to the first gap: 10 is done, so commit 11 as the next one to read.
+Messages: 10+ 11! 12+ 13+ 14^
+Safe to commit: 11
+@end
+
+And keep calling `poll()`. If you stay away longer than `max.poll.interval.ms`, Kafka thinks you are dead.
+
+> "I would keep remote calls out of the transaction: first save with status PENDING, then call, then update."
+
+Q: A method in a class calls another method of the same class that has @Transactional. What happens?
++ No transaction is opened :: The call does not go through the proxy.
+- A new transaction is opened :: Only if the call comes from outside, through the proxy.
+- Spring throws an error at startup :: It says nothing, which is why this is so nasty.
+
+Q: A @Transactional method throws a checked exception. What does Spring do by default?
++ It commits :: Rollback happens by default only for RuntimeException and Error.
+- It rolls back :: Only if you set rollbackFor.
+- It tries again :: It never retries by itself.

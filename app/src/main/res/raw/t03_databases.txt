@@ -1,0 +1,80 @@
+@topic Databases
+@about Choosing a store, indexing, replication and sharding.
+
+ID: sql-vs-nosql
+Q: When would ScyllaDB or Aerospike beat PostgreSQL for a workload, and what do you give up?
+A: **Key-based access at scale:** they partition by key and give predictable low latency for known access patterns, which suits profiles, sessions and counters.
+A: **You give up** joins, ad-hoc queries and multi-row transactions, and you model data per query.
+A: Pick PostgreSQL when data is relational, queries are not known up front, or you need transactions. Many systems use both.
+
+ID: index-btree
+Q: How does an index speed up reads, and what does it cost?
+A: A B-tree index keeps keys sorted so lookups and range scans take O(log n) instead of a full table scan.
+A: Every write must also update each index, so more indexes mean slower writes and more storage.
+A: For a composite index (a, b, c) queries should use a leftmost prefix. Order columns equality first, then range. Newer PostgreSQL (18) can skip-scan some indexes, but do not rely on it.
+
+ID: lsm-vs-btree
+Q: LSM tree vs B-tree storage engines: what is the trade-off?
+A: **B-tree:** updates in place, good read performance and predictable latency, more random write I/O.
+A: **LSM tree:** buffers writes in memory, flushes sorted files, merges them later (compaction). Very high write throughput, but reads may check several files and compaction adds background load.
+A: Write-heavy logging or event workloads suit LSM; read-heavy transactional ones suit B-trees.
+
+ID: replication
+Q: How does leader-follower replication work, and what goes wrong?
+A: Writes go to the leader and are copied to followers; reads can be spread across followers.
+A: **Async** replication is fast but followers lag, so a user may not see their own write. **Sync** replication is safer but slower and less available.
+A: Fixes for lag: read your own writes from the leader, or pin a session to a replica that is caught up.
+
+ID: sharding
+Q: What are the sharding strategies and their pitfalls?
+A: **Hash:** even spread, but range queries hit all shards. **Range:** good range scans, but hot spots on recent keys. **Directory:** a lookup table, flexible but another thing to keep available.
+A: Cross-shard joins and transactions are expensive, so choose the shard key to keep related data together.
+A: Plan resharding early. Consistent hashing or many small virtual shards avoid moving most data.
+
+ID: consistent-hashing
+Q: What problem does consistent hashing solve?
+A: With hash(key) mod N, adding or removing a node remaps almost every key.
+A: Consistent hashing places nodes and keys on a ring; a key belongs to the next node clockwise, so a change moves only about 1/N of the keys.
+A: Virtual nodes (many points per server) even out load and let stronger servers take more.
+
+ID: isolation-levels
+Q: What do transaction isolation levels prevent, and why do the names mislead?
+A: **Names vary by engine.** PostgreSQL Read Uncommitted behaves as Read Committed, and its Repeatable Read is snapshot isolation.
+A: **Snapshot isolation** gives a stable view and prevents phantoms but still allows **write skew**. Only Serializable prevents it, and it can fail with a retryable error.
+A: Anomalies to name: dirty read, non-repeatable read, phantom, lost update, write skew.
+
+ID: cassandra-data-modeling
+Q: How do you model data in Cassandra or ScyllaDB, and why is it query-first?
+A: Design one table per query: the **partition key** picks the node, **clustering columns** sort rows inside the partition.
+A: No joins and no ad-hoc filters, so denormalise and duplicate data per access pattern.
+A: Keep partitions bounded (time-bucket them), because huge or hot partitions cause latency spikes and uneven load.
+
+ID: tombstones
+Q: What is a tombstone in Cassandra/ScyllaDB and why do deletes and TTLs hurt reads?
+A: Deletes (and expired TTLs) write a **tombstone** marker; the data is purged only after compaction and `gc_grace_seconds`.
+A: Reads must scan past tombstones, so queue-like tables with many deletes get slow and can hit tombstone thresholds.
+A: Avoid delete-heavy patterns; use time-window compaction and bucketed partitions for TTL data.
+
+ID: hot-partition
+Q: What is a hot partition and how do you avoid it in a wide-column or key-value store?
+A: One partition key gets disproportionate traffic or data (a big customer, "today" as key), so one node saturates while others idle.
+A: Add a salt or bucket to the key, split by time window, or cache the hot item.
+A: Check the key distribution before launch, not after the first incident.
+
+ID: mvcc-vacuum
+Q: How does PostgreSQL MVCC work and why is VACUUM needed?
+A: Updates create a new row version; readers see a snapshot, so readers do not block writers.
+A: Old versions (dead tuples) pile up and must be reclaimed by **VACUUM**, otherwise tables and indexes bloat.
+A: Long-running transactions hold back cleanup, which is a common cause of bloat.
+
+ID: explain-analyze
+Q: A query is slow. How do you find out why?
+A: Run **EXPLAIN (ANALYZE, BUFFERS)** and compare estimated vs actual row counts; big gaps mean stale statistics.
+A: Look for sequential scans on big tables, wrong join order, sorts spilling to disk, and N+1 patterns from the app.
+A: Fix with the right index, a rewritten query, or fresh statistics, then re-measure.
+
+ID: covering-index
+Q: What is a covering index and when is it worth it?
+A: An index that contains every column a query needs, so the DB answers from the index without touching the table (index-only scan).
+A: It cuts random I/O for hot read paths but makes the index bigger and writes slower.
+A: In PostgreSQL index-only scans also need a recently vacuumed visibility map.

@@ -1,0 +1,74 @@
+@topic Security and Auth
+@about Tokens, OAuth, service-to-service trust and common vulnerabilities.
+
+ID: authn-authz
+Q: Authentication vs authorization?
+A: **Authentication** proves who you are. **Authorization** decides what you may do.
+A: Check authorization on every request, on the server, per resource. Hiding a button is not a control.
+A: Common models: role-based (RBAC) and attribute-based (ABAC); object-level checks stop one user reading another's data.
+
+ID: jwt
+Q: What are the strengths and risks of JWT access tokens?
+A: A signed JWT carries claims, so services can verify it without a database call. Good for stateless APIs.
+A: Revocation is hard before expiry, so keep access tokens short-lived and use refresh tokens.
+A: Always verify the signature, algorithm, expiry, issuer and audience. Never accept the "none" algorithm and never put secrets in the payload (it is encoded, not encrypted).
+
+ID: oauth-flows
+Q: Which OAuth 2.0 flow fits which client, and what do current guidelines say?
+A: **Authorization code with PKCE** for browser and mobile apps acting for a user. RFC 9700 requires PKCE for public clients and recommends it for all clients.
+A: **Client credentials** for service-to-service calls with no user.
+A: **Do not use** the implicit grant or the password grant, and match redirect URIs exactly. OpenID Connect adds identity on top.
+
+ID: mtls
+Q: What is mutual TLS and why use it between services?
+A: Both sides present certificates, so each proves its identity and traffic is encrypted.
+A: It supports zero-trust: being inside the network is not enough to be trusted.
+A: The cost is certificate issuing and rotation, usually handled by a service mesh or internal CA.
+
+ID: secrets
+Q: How should secrets be handled?
+A: Keep them out of source control, images and logs. Use a secrets manager and inject them at runtime.
+A: Rotate regularly and be able to rotate fast after a leak.
+A: Give each service its own least-privilege credentials so one leak has a small blast radius.
+
+ID: injection
+Q: How do you prevent injection and request-forgery bugs?
+A: **SQL injection:** use parameterised queries or prepared statements, never string concatenation.
+A: **SSRF:** when the server fetches a user-supplied URL, allow-list hosts and block internal and metadata addresses.
+A: Validate input on the server, encode output for its context, and run services with least privilege.
+
+ID: password-storage
+Q: How should passwords be stored?
+A: Never plain text or reversible encryption. Store a slow, salted hash made with a memory-hard algorithm.
+A: OWASP order: **Argon2id** (at least 19 MiB, 2 iterations, parallelism 1), then scrypt; bcrypt only for legacy (72-byte limit); PBKDF2 (600,000 iterations) where FIPS is required.
+A: Add rate limiting and multi-factor authentication to login endpoints.
+
+ID: bola-idor
+Q: What is BOLA/IDOR and how do you prevent it?
+A: A user changes an object id in the request (`/orders/123`) and reads someone else's data because only authentication was checked.
+A: Enforce **object-level authorization** on every request (an owner or tenant check in the query), not just role checks.
+A: It is the number one risk in the OWASP API Security Top 10.
+
+ID: jwt-vs-opaque
+Q: JWT vs opaque tokens with introspection: how do you choose?
+A: **JWT:** verified locally with the public key (JWKS), no network call; revocation waits for expiry.
+A: **Opaque:** the server checks a store each time; instant revocation, extra latency and a dependency.
+A: Many systems use short-lived JWTs plus revocable refresh tokens.
+
+ID: csrf-cors
+Q: What is the difference between CSRF and CORS?
+A: **CSRF** tricks a browser into sending authenticated requests with cookies; defend with SameSite cookies and CSRF tokens.
+A: **CORS** is the browser policy for which origins may read cross-origin responses; it does not protect the server from being called.
+A: Bearer tokens in headers are not auto-sent, so CSRF mostly applies to cookie sessions.
+
+ID: token-storage
+Q: Where should a browser app store tokens?
+A: Prefer **HttpOnly, Secure, SameSite** cookies, which scripts cannot read, so XSS cannot steal them.
+A: localStorage is readable by any injected script.
+A: Use short-lived access tokens and rotate refresh tokens.
+
+ID: supply-chain
+Q: How do you reduce risk from vulnerable dependencies (Log4Shell-style)?
+A: Keep an **SBOM**, run dependency scanning in CI, and pin and update versions regularly.
+A: Know which services use a library so a CVE can be triaged quickly.
+A: Reduce attack surface: minimal images, no unnecessary network egress.

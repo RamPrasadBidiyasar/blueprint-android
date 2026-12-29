@@ -1,0 +1,74 @@
+@topic Observability and Ops
+@about Signals, SLOs, safe deploys and incidents.
+
+ID: golden-signals
+Q: What are the four golden signals?
+A: **Latency** (separate successful from failed requests), **traffic**, **errors**, **saturation** (how full the most constrained resource is).
+A: Put them on one dashboard per service and alert on symptoms users feel.
+A: Add percentiles for latency; averages hide the slow tail.
+
+ID: sli-slo-sla
+Q: SLI, SLO, SLA and error budget: how do they relate?
+A: **SLI** is a measurement (for example the share of requests under 300 ms). **SLO** is the target for it (99.9% over 30 days). **SLA** is a contract with consequences.
+A: The **error budget** is 100% minus the SLO. While budget remains, ship faster; when it is spent, slow down and fix reliability.
+A: Pick SLIs from the user's view, not from server internals.
+
+ID: logs-metrics-traces
+Q: When do you use logs, metrics and traces?
+A: **Metrics:** cheap aggregates over time; good for dashboards and alerts ("is something wrong?").
+A: **Traces:** one request across services with timing per hop; good for "where is it slow?".
+A: **Logs:** detailed events for "what exactly happened?". Use structured logs with a request or trace id so the three connect.
+
+ID: alerting
+Q: What makes an alert good?
+A: It is **actionable**: someone must do something now. If it fires and nobody acts, delete or downgrade it.
+A: Alert on symptoms (error rate, latency vs SLO) and use causes (CPU, queue depth) as dashboards or tickets.
+A: Include a runbook link, and use multi-window burn-rate alerts to avoid both noise and slow detection.
+
+ID: deploy-strategies
+Q: Compare rolling, blue-green and canary deployments.
+A: **Rolling:** replace instances gradually; cheap, but old and new versions run together.
+A: **Blue-green:** run two full environments and switch traffic; instant rollback, double capacity during the switch.
+A: **Canary:** send a small share of traffic to the new version and watch metrics before widening. Feature flags separate deploy from release.
+
+ID: safe-migrations
+Q: How do you change a database schema without downtime?
+A: Use **expand and contract**: add the new column or table (compatible with old code), deploy code that writes both, backfill, switch reads, then remove the old one later.
+A: Each step must be safe with both the old and new application version running.
+A: Avoid long locks: add indexes concurrently and backfill in small batches.
+
+ID: incident-basics
+Q: What is the right order of work during an incident?
+A: **Mitigate first** (roll back, fail over, shed load), then investigate. Restoring service beats finding the root cause.
+A: Keep one incident lead, one communication channel and regular status updates.
+A: Afterwards write a blameless postmortem: timeline, contributing causes, and follow-up actions with owners.
+
+ID: burn-rate-alerts
+Q: What is a burn-rate alert?
+A: Burn rate is how fast you consume the error budget relative to the SLO window: 1 means exactly on budget, 14 means the budget is gone in about 2 days of a 30-day window.
+A: Page on a high burn over short and long windows together (for example 1h and 5m); ticket on slow burn.
+A: This catches fast outages quickly and slow leaks without noisy flapping.
+
+ID: metric-cardinality
+Q: Why can a high-cardinality label take down your metrics system?
+A: Every unique label combination (user id, request id, URL with ids) creates a new time series; memory and cost explode.
+A: Use bounded labels (route template, status class) and put per-request detail in traces or logs.
+A: Histograms need buckets chosen for your SLO latency thresholds.
+
+ID: cascading-failure
+Q: How does a cascading (metastable) failure start and how do you stop it?
+A: A trigger (cache outage, spike) raises latency; retries and queues add load, which keeps the system overloaded even after the trigger is gone.
+A: Break the loop: shed load, cap retries, shrink queues, add circuit breakers and graceful degradation.
+A: Test with load tests that include failure injection.
+
+ID: load-test-capacity
+Q: How do you find the capacity limit of a service before production does?
+A: Load test against realistic data and traffic mix, ramping until latency or errors cross the SLO; the knee is your limit.
+A: Watch saturation of the first bottleneck (CPU, DB connections, GC, downstream).
+A: Keep headroom for a node loss and traffic peaks; repeat after big changes.
+
+ID: kafka-consumer-monitoring
+Q: Which signals tell you a Kafka pipeline is unhealthy?
+A: **Consumer lag** (and its growth rate), under-replicated partitions, request latency, and rebalance frequency.
+A: On the app side: processing time per record, error and DLQ rate, and GC pause time.
+A: Alert on lag growth relative to your freshness SLO rather than raw lag.

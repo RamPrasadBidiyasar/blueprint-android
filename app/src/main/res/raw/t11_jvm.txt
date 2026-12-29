@@ -1,0 +1,74 @@
+@topic JVM and Concurrency
+@about Pools, GC, memory, locks and threads in Java services.
+
+ID: thread-pool-sizing
+Q: How do you size a thread pool?
+A: **CPU-bound** work: about the number of cores. More threads only add context switching.
+A: **IO-bound** work: cores x (1 + wait time / compute time), so more threads while others wait.
+A: Use a bounded queue and a clear rejection policy. An unbounded queue hides overload and grows memory.
+
+ID: connection-pool
+Q: Why should a database connection pool be small, and how do you size it?
+A: The database can only run so many queries at once; extra connections just queue inside it.
+A: HikariCP's starting point is about **(core count x 2) + effective spindles** for the whole DB, then measure. Multiply per-instance pools by the instance count.
+A: If threads wait for a connection, find the slow query or long transaction before enlarging the pool.
+
+ID: gc-basics
+Q: How do G1 and ZGC differ in current JDKs, and why does GC matter for latency?
+A: **G1** is the default: region-based, with a pause-time goal; pauses grow with heap size and live data.
+A: **ZGC** collects concurrently for very short pauses on large heaps. It is generational by default since JDK 23, and the old non-generational mode was removed in JDK 24.
+A: A pause stalls every request, so it shows up in p99. Cut allocation rate first, then pick the collector.
+
+ID: memory-leaks
+Q: What causes memory leaks in Java and how do you find them?
+A: Objects stay reachable when they should not: static collections, unbounded caches, listeners never removed, uncleaned **ThreadLocal** values in pooled threads.
+A: Symptoms: heap climbing after each GC, then OutOfMemoryError.
+A: Take a heap dump (jcmd or jmap) and open it in a tool such as Eclipse MAT; look at the dominator tree and paths to GC roots.
+
+ID: volatile-sync-atomic
+Q: volatile vs synchronized vs atomic classes?
+A: **volatile:** a write happens-before later reads of that variable, so earlier writes become visible too. It is not an atomic read-modify-write (`counter++` is still unsafe).
+A: **synchronized / Lock:** mutual exclusion plus visibility for a block of code; can block.
+A: **Atomics (CAS):** lock-free atomic updates of one variable; use LongAdder for hot counters.
+
+ID: virtual-threads
+Q: When do virtual threads (Java 21+) help, and when can they still pin?
+A: They make blocking IO cheap, so thread-per-request scales to thousands of threads. They do not speed up CPU-bound work.
+A: **JDK 21 to 23:** blocking inside `synchronized` pins the carrier thread, so prefer `ReentrantLock`. **JDK 24+ (JEP 491):** monitors no longer pin.
+A: Pinning still happens in native frames, class loading and class initialization. Limit concurrency with semaphores, not small pools.
+
+ID: deadlock
+Q: What causes a deadlock and how do you avoid and detect it?
+A: Threads wait for each other in a cycle. It needs mutual exclusion, hold and wait, no preemption and a circular wait.
+A: Avoid it by always taking locks in one global order, holding locks briefly, and using tryLock with a timeout.
+A: Detect it with a thread dump (jstack or jcmd Thread.print), which reports Java-level deadlocks.
+
+ID: container-memory
+Q: Why does a JVM in a container get OOM-killed even though heap is below the limit?
+A: The JVM uses memory beyond the heap: metaspace, thread stacks, direct buffers, code cache, GC structures.
+A: Size the heap as a percentage (`-XX:MaxRAMPercentage`, often 50 to 75%), not a fixed -Xmx near the container limit.
+A: Check with Native Memory Tracking.
+
+ID: concurrenthashmap
+Q: How does ConcurrentHashMap stay safe under concurrency, and what is it not safe for?
+A: Reads are lock-free; writes use CAS and fine-grained locking per bin.
+A: Individual operations are atomic; check-then-act sequences are not, so use computeIfAbsent, merge or compute.
+A: Keep compute functions short and do not modify the map inside them.
+
+ID: transactional-proxy
+Q: Why might Spring's @Transactional not take effect?
+A: It works through a proxy, so a call from another method in the same class (self-invocation) bypasses it.
+A: It applies to public methods called through the bean, and rolls back only on unchecked exceptions by default.
+A: A long transaction holds a DB connection, so never call slow remote services inside it.
+
+ID: kafkaconsumer-thread-safety
+Q: Is KafkaConsumer thread-safe, and how do you process messages in parallel?
+A: No: use one consumer per thread, except `wakeup()`, which may be called from another thread.
+A: For parallelism, hand records to a worker pool but commit offsets only after processing completes.
+A: Keep polling within `max.poll.interval.ms` or the consumer is kicked out of the group.
+
+ID: completablefuture-pool
+Q: What goes wrong with CompletableFuture default executors?
+A: Async stages use the shared ForkJoin common pool (about cores minus one threads); blocking calls there starve every other user of the pool.
+A: Pass your own bounded executor for IO and add timeouts (`orTimeout`).
+A: Handle exceptions explicitly or failures can vanish.

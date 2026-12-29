@@ -1,0 +1,46 @@
+<!doctype html><meta charset="utf-8"><title>Figure sweep</title>
+<style>body{font:14px monospace;margin:16px}iframe{width:360px;height:740px;border:1px solid #999}</style>
+<pre id="out">running</pre><iframe id="f"></iframe>
+<script>
+/* Opens each lesson at phone width, walks every figure step and reports text or lines that do not fit. */
+(async function () {
+  var f = document.getElementById('f'), out = document.getElementById('out'), bad = [], list = await (await fetch('index.json')).json();
+  function hit(a, b, m) { return a.left < b.right - m && b.left < a.right - m && a.top < b.bottom - m && b.top < a.bottom - m; }
+  for (var id of list) {
+    await new Promise(function (r) { f.onload = r; f.src = id + '.html'; });
+    var d = f.contentDocument, w = f.contentWindow, errors = [];
+    for (var t = 0; t < 60 && !d.body.dataset.ready; t++) await new Promise(function (r) { setTimeout(r, 50); });
+    function say(s) { if (errors.indexOf(s) < 0) errors.push(s); }
+    if (!d.body.dataset.ready) say('did not finish drawing (script error)');
+    if (d.documentElement.scrollWidth > 360) say('page scrolls sideways: ' + d.documentElement.scrollWidth);
+    d.querySelectorAll('figure').forEach(function (fig) {
+      var title = fig.querySelector('figcaption').textContent, next = fig.querySelector('.nav .next'), steps = fig.querySelectorAll('.dots i').length || 1;
+      for (var i = 0; i < steps; i++) {
+        var svg = fig.querySelector('svg');
+        if (svg) {
+          var view = svg.getBoundingClientRect();
+          svg.querySelectorAll('.node').forEach(function (n) {
+            var box = n.querySelector('.box').getBoundingClientRect();
+            n.querySelectorAll('text').forEach(function (x) { var b = x.getBoundingClientRect(); if (b.left < box.left + 1 || b.right > box.right - 1) say(title + ': label too wide: ' + x.textContent); });
+          });
+          svg.querySelectorAll('text').forEach(function (x) { var b = x.getBoundingClientRect(); if (b.left < view.left - 1 || b.right > view.right + 1) say(title + ': text leaves the figure: ' + x.textContent); });
+          var boxes = [].slice.call(svg.querySelectorAll('.node .box'));
+          boxes.forEach(function (a, p) { boxes.slice(p + 1).forEach(function (b) { if (hit(a.getBoundingClientRect(), b.getBoundingClientRect(), 1)) say(title + ': boxes overlap'); }); });
+          svg.querySelectorAll('.wire').forEach(function (l) {
+            for (var k = 1; k < 40; k++) {
+              var x = +l.getAttribute('x1') + (l.getAttribute('x2') - l.getAttribute('x1')) * k / 40, y = +l.getAttribute('y1') + (l.getAttribute('y2') - l.getAttribute('y1')) * k / 40;
+              boxes.forEach(function (b) { var q = b.getBBox(); if (x > q.x + 1 && x < q.x + q.width - 1 && y > q.y + 1 && y < q.y + q.height - 1) say(title + ': wire ' + l.dataset.wire + ' crosses a box'); });
+            }
+          });
+        }
+        fig.querySelectorAll('.cells i').forEach(function (c) { if (c.scrollWidth > c.clientWidth + 1 || c.getBoundingClientRect().right > fig.getBoundingClientRect().right) say(title + ': cell too wide: ' + c.textContent); });
+        if (next && i < steps - 1) next.click();
+      }
+    });
+    d.querySelectorAll('td, th').forEach(function (c) { if (c.scrollWidth > c.clientWidth + 1) say('table cell too wide: ' + c.textContent); });
+    errors.forEach(function (e) { bad.push(id + ' | ' + e); });
+  }
+  out.textContent = list.length + ' lessons, ' + bad.length + ' problems\n' + bad.join('\n');
+  document.title = 'done';
+})();
+</script>

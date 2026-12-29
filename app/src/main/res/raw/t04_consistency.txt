@@ -1,0 +1,80 @@
+@topic Consistency
+@about CAP, quorums, consensus and why distributed time is hard.
+
+ID: cap-theorem
+Q: What does CAP actually say?
+A: When a network **partition** happens, a system must choose between **consistency** (every read sees the latest write) and **availability** (every request gets a response).
+A: It is not "pick any two" all the time. Partitions are a fact of life, so the real choice is C or A during one.
+A: Without a partition you can have both; the cost then shows up as latency (see PACELC).
+
+ID: pacelc
+Q: What does PACELC add to CAP?
+A: If there is a **P**artition choose **A** or **C**; **E**lse, when running normally, choose **L**atency or **C**onsistency.
+A: Replicating synchronously gives consistency but adds latency even when nothing is broken.
+A: It describes real systems better: for example a store can be PA/EL (available and fast) or PC/EC (consistent and slower).
+
+ID: eventual-vs-strong
+Q: Where is eventual consistency acceptable, and where is it not?
+A: **Acceptable:** social feeds, like counts, view counts, recommendations, search indexes. A short delay is harmless.
+A: **Not acceptable:** account balances, inventory that must not oversell, seat or ticket booking, uniqueness checks.
+A: Ask "what is the cost of a stale read?" Then use strong consistency only where that cost is real.
+
+ID: quorum
+Q: How do quorum reads and writes work (N, R, W), and what do they not guarantee?
+A: Data is stored on N replicas. A write waits for W acknowledgements, a read asks R replicas. If **R + W > N** the sets overlap, so a read **should** include the latest acknowledged write.
+A: It is not linearizability: sloppy quorums, concurrent writes, clock-based last-write-wins and failed partial writes can still give stale or lost data.
+A: Common setup N=3, R=2, W=2. In Cassandra/ScyllaDB writes always go to all replicas; the level only sets how many acknowledgements to wait for.
+
+ID: consensus
+Q: What is consensus (Raft, Paxos) and what is it used for?
+A: Nodes agree on a single value or log order even when some fail, as long as a **majority** is alive.
+A: Used for leader election, configuration and metadata (etcd, ZooKeeper) and replicated logs.
+A: Cost: each decision needs a majority round trip. Use odd cluster sizes (3 or 5); 3 nodes tolerate 1 failure, 5 tolerate 2.
+
+ID: clocks
+Q: Why can you not trust wall-clock time across machines?
+A: Clocks drift and jump (NTP corrections), so two machines can disagree about which event came first.
+A: Use **logical clocks** (Lamport, vector clocks) to order events by causality, or hybrid logical clocks.
+A: Never use timestamps alone to pick a winner for concurrent writes; last-write-wins can silently drop data.
+
+ID: split-brain
+Q: What is split-brain and how do leases and fencing tokens prevent damage?
+A: Two nodes both believe they are the leader, usually after a partition, and both accept writes.
+A: A **lease** gives leadership for a limited time, so an isolated leader loses it.
+A: A **fencing token** (a number that increases on each new leader) lets the storage reject writes from an old leader that wakes up late.
+
+ID: linearizable-vs-serializable
+Q: What is the difference between linearizability and serializability?
+A: **Linearizability:** recency guarantee for a single object; once a write completes every read sees it.
+A: **Serializability:** isolation for multi-object transactions; the outcome equals some serial order, but not necessarily the real-time order.
+A: Strict serializability gives both. CAP's "C" means linearizability.
+
+ID: session-guarantees
+Q: Which session guarantees fix the weirdness of eventual consistency for one user?
+A: **Read-your-writes:** you see your own updates. **Monotonic reads:** you never see time go backwards between requests.
+A: **Consistent prefix:** you see writes in causal order.
+A: Implement by pinning a user to a replica or leader, or by passing a version or timestamp token with reads.
+
+ID: lww-timestamps
+Q: How do Cassandra and ScyllaDB resolve conflicting writes, and what can go wrong?
+A: Each cell carries a write timestamp and **last-write-wins** picks the highest one.
+A: Clock skew or client-supplied timestamps can make an older write win, silently dropping newer data.
+A: Avoid concurrent updates to the same cell, use LWT (compare-and-set) when you need a real condition, and keep clocks synced.
+
+ID: tunable-consistency
+Q: What do ONE, QUORUM and LOCAL_QUORUM mean in Cassandra/ScyllaDB and when do you pick each?
+A: Writes always go to all replicas; the level sets how many acknowledgements the coordinator waits for.
+A: **QUORUM** is a majority of all replicas; **LOCAL_QUORUM** is a majority in the local datacenter (avoids cross-DC latency); **ONE** is fastest but weakest.
+A: With RF=3, QUORUM reads plus QUORUM writes overlap on at least one replica; repair is still needed for convergence.
+
+ID: distributed-lock-fencing
+Q: Why is a distributed lock with only a TTL unsafe for correctness?
+A: A lock holder can pause (GC, network) past the TTL, another client takes the lock, and the first one resumes and writes anyway.
+A: Use a **fencing token** checked by the resource, or avoid locks with a conditional write or compare-and-set.
+A: Locks via Redis are fine for efficiency (avoid duplicate work), not for correctness.
+
+ID: mongo-write-concern
+Q: What do MongoDB write concern and read concern control?
+A: **w:majority** acknowledges a write once a majority of replica-set members have it, so it survives a failover; **w:1** can be rolled back.
+A: **readConcern majority** reads only majority-committed data; combine with causal consistency sessions for read-your-writes.
+A: Stronger settings add latency and reduce availability when members are down.

@@ -1,0 +1,227 @@
+@module Observability and Ops
+@about Knowing that something is wrong, where it is, and how to change things safely.
+
+= signals | Metrics, logs and traces | 5
+~ Four numbers to watch, three tools, and the label that kills your monitoring.
+cards: golden-signals, logs-metrics-traces, metric-cardinality
+
+? A customer writes: "The app is slow." You have 60 services and a million log lines a minute. Where do you start?
+
+Three tools, for three questions:
+
+| Tool | Question | Cost |
+| **Metrics** | Is something wrong? | Cheap: just numbers |
+| **Traces** | **Where** is it? | Medium: often only a sample |
+| **Logs** | **What** exactly happened? | Expensive: full text |
+
+@flow From "slow" to the cause
+m 1 0 Metric : p99 is 3 s
+t 1 1 Trace
+g 0 2 Gateway : 5 ms
+o 1 2 Orders : 40 ms
+p 2 2 Prices : 2.9 s
+l 2 3 Log : lock timeout
+step m! | A metric shows that the p99 of checkout went up at 14:05. So it is real, and you know since when.
+step m>t t>g t>o t>p! p! | Open a **trace** of one slow request. It shows the time in each service. 2.9 of 3 seconds are in Prices.
+step p>l l+ | Search the logs of Prices with that **trace id**. "Lock wait timeout on table prices". Found, in three steps.
+@end
+
+This works only if each log line carries the trace id, and each service passes it on.
+
+## The four golden signals
+
+If you can have only four graphs for a service:
+
+1. **Latency:** how long? Use p50 and p99. Look at failed requests separately, since fast errors make the average look good.
+2. **Traffic:** how much is coming in?
+3. **Errors:** how many fail?
+4. **Saturation:** how full is the tightest part? Threads, connections, memory, disk.
+
+## The expensive label
+
+A metric with labels makes one time series for **each combination** of values.
+
+- `method` (5) × `status` (5) × `route` (40) = 1,000 series. Fine.
+- Add `user_id` with a million users, and you get a billion. Your monitoring falls over, usually during an incident.
+
+Metrics get labels with **few** possible values. User ids and order ids belong in logs and traces. And use the route pattern `/orders/{id}`, not the real URL.
+
+> "I would start with the four golden signals for each service, and pass a trace id everywhere, so I can go from a graph to one request to its logs."
+
+Q: You want to know which of eight services makes a request slow. What do you open?
++ A trace :: It shows the time spent in each service for one request.
+- The logs of all eight services :: You can work it out from there, but slowly.
+- A CPU graph :: The slow service may just be waiting, with a low CPU.
+
+Q: Someone adds the label user_id to a metric. Why is that a problem?
++ Each user creates new time series, and the number explodes :: Memory and cost grow with every combination of labels.
+- User ids are secret :: Maybe, but the first problem is the number.
+- Metrics cannot have labels :: They can, as long as there are few values.
+
+= slo | SLOs and good alerts | 6
+~ Choosing a target, spending the error budget, and only waking people for a reason.
+cards: sli-slo-sla, burn-rate-alerts, alerting
+
+? "How reliable should it be?" The product manager says 100%. If you agree, you may never deploy again.
+
+Three words, from measuring to promising:
+
+- **SLI**: what you measure. "The share of requests that work and take less than 300 ms."
+- **SLO**: your own target. "99.9% over 30 days."
+- **SLA**: a contract. "Below 99.5% you get money back." Always weaker than your SLO, so that you notice first.
+
+## The error budget
+
+99.9% means that 0.1% may fail. With 10 million requests a month, that is **10,000 failures you are allowed**. This is your error budget.
+
+@cells Spending the budget
+-- Start of the month. 10,000 failures are allowed. The team ships a lot and tries things.
+Budget: ■+ ■+ ■+ ■+ ■+ ■+ ■+ ■+ ■+ ■+
+-- A bad deploy used up 40% in one hour. Still fine, keep going, but carefully.
+Budget: ■+ ■+ ■+ ■+ ■+ ■+ □% □% □% □%
+-- Nearly empty in week two. Now everyone works on stability, until there is budget again.
+Budget: ■! □% □% □% □% □% □% □% □% □%
+@end
+
+It ends the old fight. Developers want to ship, operations wants calm. Now a number decides.
+
+## Which alert may wake someone?
+
+A good alert means: **users are hurt, and a person must act now**.
+
+| Wake me up | Make a ticket |
+| 5% of payments fail | CPU is at 85% |
+| The budget will be gone in hours | The disk is full in two weeks |
+
+High CPU with happy users is not an emergency. Alert on what the **user** feels, and use the rest to find the cause.
+
+## Burn rate
+
+How fast are you using up the budget?
+
+- Burn rate **1**: it lasts exactly 30 days.
+- Burn rate **14**: it is gone in about two days. Wake someone.
+
+Check two windows together, for example the last hour **and** the last 5 minutes. The long one ignores small spikes. The short one stops the alarm soon after the problem is over.
+
+! An alert that fires every night and is ignored is worse than no alert. It teaches people to ignore the real one. Fix it or delete it.
+
+> "I would set an SLO on checkout: 99.9% succeed within 300 ms. The pager goes off on burn rate, not on CPU."
+
+Q: The SLO is 99.9% and there are 2 million requests in the window. How many may fail?
++ 2,000 :: 0.1% of 2 million.
+- 20,000 :: That would be 99%.
+- 200 :: That would be 99.99%.
+
+Q: Which one should wake someone at 3 a.m.?
++ Checkout fails for 8% of users :: Users are hurt now, and a person has to act.
+- CPU at 90%, while all requests are fast :: Nobody is hurt. Look at it in the morning.
+- One of twelve servers restarted :: The system healed by itself. That is what it is for.
+
+= safe-changes | Shipping without fear | 6
+~ Rolling, blue-green and canary, and changing a table while people use it.
+cards: deploy-strategies, safe-migrations
+
+? Most outages are not caused by broken hardware. They are caused by **us**, changing something.
+
+@cells Three ways to bring out version 2
+-- **Rolling:** replace servers one by one. Cheap, but for a while both versions run together.
+Servers: v2+ v2+ v1 v1 v1 v1
+-- **Blue-green:** build a full second set, test it, then switch all traffic at once. Going back takes seconds. You pay for double the machines.
+Blue: v1% v1% v1% v1%
+Green: v2+ v2+ v2+ v2+
+-- **Canary:** send 1% of users to v2 and compare errors and speed. Good? 10%, 50%, all. Bad? Only 1% noticed.
+Servers: v2^ v1 v1 v1 v1 v1 v1 v1
+@end
+
+**Feature flags** separate two things: *deploying* the code and *turning it on*. The code is live but sleeping. You can switch it on for your own team first, and off again without a deploy.
+
+## Changing a table while it is in use
+
+With every one of these, old and new code run **at the same time**. So the database must fit both. If you rename a column in one step, the old servers crash right away.
+
+Use **expand and contract**. Rename `name` to `full_name`:
+
+@flow Rename a column in five safe steps
+a 1 0 1 Add new column
+b 1 1 2 Write to both
+c 1 2 3 Copy old rows
+d 1 3 4 Read the new one
+e 1 4 5 Drop the old one
+step a | Add `full_name`, empty. Old code does not notice.
+step a>b | New code writes **both** columns and still reads the old one.
+step b>c | Fill the old rows in small batches, such as 1,000 at a time, so nothing is locked for long.
+step c>d d+ | Switch the reads to the new column. Wait a few days. You can still go back.
+step d>e | Only now remove the old one.
+@end
+
+Five boring steps and no downtime.
+
+! Creating an index can block writes to the table for minutes. In PostgreSQL use `CREATE INDEX CONCURRENTLY`.
+
+> "I would canary this at 1% and compare the error rate. The schema change goes out first, and works with both the old and the new code."
+
+Q: Why must a schema change work with the old code too?
++ During a deploy, old and new servers run at the same time :: And if you roll back, the old code has to work again.
+- The database does not allow other changes :: It does. It is your servers that would crash.
+- Because old code is faster :: This has nothing to do with speed.
+
+Q: You want as few users as possible to notice a bad release. What do you choose?
++ Canary :: Only a small share of users gets the new version at first.
+- Blue-green :: You can go back quickly, but all users are switched at once.
+- Rolling, without looking at metrics :: It goes on to replace all servers, good or bad.
+
+= incidents | When it breaks anyway | 5
+~ Stop the pain first, then find out why. And know your limit before your users do.
+cards: incident-basics, load-test-capacity
+
+? Payments are failing. Two people read logs, one restarts things, the boss asks for news every two minutes. Ten minutes ago somebody deployed. Nobody has said it out loud.
+
+## Stop the pain first
+
+@flow The order of work
+a 1 0 Alert
+m 1 1 Mitigate : stop the pain
+r 1 2 Find the cause
+p 1 3 Learn : postmortem
+step a | First: how bad is it, who is affected, and **what changed** in the last hour?
+step a>m m+ | **Mitigate.** Roll back, switch to the other region, turn off the feature. You do not need to understand it yet.
+step m>r | Users are fine again. **Now** you can look for the cause in peace.
+step r>p | Write it down without blame: what happened, why did the system allow it, and what will we change? Each action gets a name and a date.
+@end
+
+The most common mistake is searching for the cause while users are still suffering. Was there a deploy ten minutes ago? Roll it back. If it was not the deploy, you lost two minutes.
+
+**One** person leads. They do not type, they decide, and they give regular updates. So the boss stops asking.
+
+Why no blame? People who are afraid hide things. "Ravi ran the wrong command" teaches nothing. "The tool lets anyone delete production without asking" can be fixed.
+
+## Know your limit
+
+Do you know how many requests a second your service can take? If not, your users will find out for you.
+
+@bars Latency while the load goes up
+1,000 a second | 40 | 40 ms
+2,000 a second | 45 | 45 ms
+3,000 a second | 60 | 60 ms
+3,500 a second | 210 | 210 ms
+4,000 a second | 900 | 900 ms
+@end
+
+The limit is not where it crashes. It is the **bend**, here at about 3,000.
+
+- Use real-looking data. A test with ten products always hits the cache.
+- See **what** gets full first: CPU, connections, threads, or the service behind you.
+- Keep room for one dead server and a busy evening.
+
+> "First I would roll back, because the errors began right after the deploy. The cause can wait until users can pay again."
+
+Q: Errors start five minutes after a deploy. What do you do first?
++ Roll back :: It is quick, and most likely right. Look for the cause afterwards.
+- Read the new code to find the bug :: Users keep suffering while you read.
+- Add more servers :: A bug runs just as badly on more servers.
+
+Q: In a load test, latency goes from 60 ms at 3,000 a second to 900 ms at 4,000. What is the safe limit?
++ Below 3,000 :: After the bend, a small spike makes everything slow. You also need room to lose a server.
+- 4,000, because it did not crash :: At 900 ms many users have already given up.
+- 3,900 :: You would be far past the bend.

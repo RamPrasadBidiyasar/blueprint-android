@@ -1,0 +1,240 @@
+@module Service Patterns
+@about Keeping data correct when one business action touches many services.
+
+= service-boundaries | Where to cut | 5
+~ Good service lines, the distributed monolith, and moving off an old system.
+cards: service-boundaries, gateway-bff, strangler-fig
+
+? You split one application into twelve services. Now each feature needs five teams, all twelve are deployed together, and everything is slower. What went wrong?
+
+You got a **distributed monolith**: all the pain of a network and none of the freedom. The cut was made in the wrong place.
+
+## Cut by business, not by layer
+
+| Bad cut | Good cut |
+| "Database service", "validation service" | Orders, payments, catalogue |
+| One feature touches all of them | One feature mostly stays in one |
+| Shared tables | Each service owns its data |
+
+A good test: can **one team** change and deploy it alone, on a Tuesday afternoon?
+
+Signs of a bad cut:
+
+- Services must be deployed together.
+- Two services write to the same table.
+- One click runs through a chain of six calls.
+
+Start with fewer, bigger services. Splitting one later is easier than gluing two together.
+
+## The front door
+
+An **API gateway** is one entry for all clients. It does what each service would otherwise repeat: login check, rate limits, routing, logging. A **backend for frontend (BFF)** is a small gateway for one kind of client, such as mobile. It collects the data for a screen in one answer.
+
+Keep business rules out of it. Otherwise it becomes the new monolith.
+
+## Leaving an old system
+
+Do not rewrite everything at once. You would stand still for a year and then switch over on one scary night. Let the new system grow **around** the old one.
+
+@flow The strangler fig
+u 1 0 Users
+g 1 1 Routing layer
+old 0 2 Old monolith
+new 2 2 New service
+step u>g g>old | Put a thin routing layer in front. At first it sends everything to the old system. Nothing has changed, and that is the point.
+step g>old g>new | Build **one** part new, such as search. First send it a copy of the real traffic and compare the answers.
+step g>new new+ | Then send 1% of users, 10%, all. If something is wrong, you switch back in a second.
+step g>new old! | Repeat for each part. One day nobody calls the old system any more, and you turn it off.
+@end
+
+> "I would start with a few services along business lines, each with its own data. More services only when a team or a load problem really needs it."
+
+Q: Which sign points to a distributed monolith?
++ Services have to be deployed together :: If they cannot change on their own, the split brought cost and no freedom.
+- Each service has its own database :: That is a sign of a healthy split.
+- Services are written in different languages :: This can be a nuisance, but it is not the problem.
+
+Q: How do you replace a big old system with the least risk?
++ Part by part, behind a routing layer :: Each step is small, can be compared, and can be undone.
+- Build everything new and switch on one night :: If something is missing you find out with all users at once.
+- Stop all new features for a year :: The business will not wait, and the risk stays at the end.
+
+= saga | Sagas: undo instead of rollback | 6
+~ One booking, three services, and what happens when the last one says no.
+cards: saga, two-phase-commit, saga-compensation-failure
+
+? A trip is a flight, a hotel and a payment. Three services, three databases. The flight is booked, the hotel is booked, and the card is declined. There is no single ROLLBACK for all three.
+
+## The old answer: two-phase commit
+
+A coordinator asks all of them: "Can you?" If all say yes, it says "Do it". The trouble: after saying yes, each one **holds its locks** until it hears back. If the coordinator dies at that moment, everybody is stuck. One slow participant slows down all.
+
+Inside one database system it is fine. Between services that different teams own, people avoid it.
+
+## The saga
+
+Make each step its own small transaction, and for each step have an **undo** (a compensation).
+
+@flow A trip that fails at the end
+f 1 0 Book flight
+h 1 1 Book hotel
+p 1 2 Charge card
+ch 0 1.5 Cancel hotel
+cf 0 0.5 Cancel flight
+step f+ | Step 1: the flight is booked and **committed**. Everybody can see it.
+step f>h f+ h+ | Step 2: the hotel is booked and committed too.
+step h>p! p! | Step 3: the card is declined.
+step p>ch ch | Now walk back. Cancel the hotel...
+step ch>cf cf | ...and cancel the flight. The result is as if nothing had happened. Almost: for a moment others saw a booked seat.
+@end
+
+## Who leads?
+
+| | Choreography | Orchestration |
+| How | Each service reacts to events | One coordinator gives the orders |
+| Good | No central part | You can see where a saga stands |
+| Bad | Nobody sees the whole flow | One more service to run |
+
+Two or three steps: events are fine. More than that: use an orchestrator.
+
+## What if the undo fails?
+
+Then you **try again until it works**. So:
+
+- Each undo must be idempotent.
+- Save after each step how far you are. After a crash the saga goes on from there.
+- Put the steps you **cannot** undo at the end. You cannot un-send an email.
+- If it is stuck for an hour, a person must hear about it.
+
+! An undo is not a rollback. Others may have seen the in-between state. If that is a problem, use a status like "pending" until the saga is finished.
+
+> "I will use a saga with an orchestrator. Payment comes last, since a declined card is the most likely failure and then there is little to undo."
+
+Q: What is the main weakness of two-phase commit between services?
++ Everyone holds locks while waiting for the coordinator :: If it dies in between, they are stuck.
+- It can only handle two services :: "Two" means two phases. It can have many participants.
+- It cannot guarantee that all commit :: It is built for that. The price is the problem.
+
+Q: A saga sends a confirmation email. Where should this step go?
++ At the end :: You cannot undo an email, so send it when nothing can fail any more.
+- At the start, so the user knows quickly :: If a later step fails, the email was wrong.
+- It does not matter :: The order decides what you must be able to undo.
+
+= outbox | The outbox: save and tell, together | 6
+~ Why "save, then publish" loses events, and the table that fixes it.
+cards: outbox, dual-write, cdc-vs-polling, inbox-idempotent-consumer
+
+? The order is saved in the database. The next line of code sends "order placed" to Kafka. Between the two lines the server restarts. The customer paid, and the warehouse never hears about it.
+
+This is the **dual write** problem. Two systems, no shared transaction.
+
+```
+orderRepository.save(order);
+// crash here = event lost
+kafka.send("order-placed", order);
+```
+
+Turn the lines around? Then a crash means that the warehouse packs an order that does not exist. The order of the lines only decides **which** bug you get.
+
+@flow The outbox
+app 1 0 Order service
+o 0 1.2 orders [db]
+x 2 1.2 outbox [db]
+rel 2 2.4 Relay
+k 1 3.4 Kafka [q]
+w 0 2.4 Warehouse
+step app>o app>x | Write the order **and** the event into the same database, in **one transaction**. Both are there, or neither is.
+step x>rel | A small relay reads new rows from the outbox table.
+step rel>k | It sends them to Kafka and marks them as sent.
+step rel>k! rel! | It crashes after sending, but before marking? Then it sends again. So the event can come **twice**, but never zero times.
+step k>w w+ | The warehouse must be able to handle duplicates.
+@end
+
+## How does the relay find new rows?
+
+- **Polling:** ask the table each second. Easy to build. It adds a little delay and some load.
+- **CDC** (change data capture): a tool such as Debezium reads the database's own log of changes. Fast and light on the database, but one more system to run.
+
+Start with polling. Move to CDC when the delay or the load hurts.
+
+## The other side: the inbox
+
+The receiver keeps a table with the ids of the messages it has handled. In **one transaction** it inserts the id and makes its change. The same message again? The id is already there, the insert fails, and it is skipped.
+
+Outbox at the sender, inbox at the receiver. Together: nothing lost, nothing doubled.
+
+> "I will not write to the database and Kafka separately. The event goes into an outbox table in the same transaction, and a relay publishes it."
+
+Q: What does the outbox guarantee?
++ Each event is published at least once :: It is saved with the data, and sent until it works. Duplicates can happen.
+- Each event is published exactly once :: The relay can crash after sending and then send again.
+- Events arrive at once :: There is a small delay until the relay picks them up.
+
+Q: You publish to Kafka first and then save to the database. What can go wrong?
++ An event goes out for an order that was never saved :: A crash or a failed save after the send leaves others with a false story.
+- Nothing, that order is safe :: It only changes which half can be missing.
+- The event is lost :: That happens in the other order, when you save first.
+
+= cqrs-events | CQRS and event sourcing | 6
+~ A different shape for reading, and keeping the story instead of the result.
+cards: cqrs, event-sourcing, api-composition
+
+? The order page shows the order, the customer's name, the delivery status and the product photos. That data lives in four services, and the page is opened 5,000 times a second.
+
+You have two ways.
+
+**API composition:** call all four and put the answers together. Simple and always fresh. But you wait for the slowest one, and if one is down the page has a hole.
+
+**CQRS:** build a separate copy that already has the **shape of the page**. One read, no joins.
+
+@flow Write here, read there
+u 1 0 User
+w 0 1 Write model : rules, tables
+k 1 2 Events [q]
+b 2 3 Builder
+r 2 1 Read model : ready page [db]
+step u>w | A **command** such as "cancel my order" goes to the write side. It checks the rules and saves.
+step w>k | It publishes what happened: "order cancelled".
+step k>b b>r | A builder listens to events from all four services and updates the ready-made page.
+step u>r r+ | A **query** reads that page in one step. 5,000 a second is easy.
+step u>r! | The price: for a moment after the cancel, the page still says "active". It is **eventually consistent**.
+@end
+
+Is it worth it? Yes, if reading and writing look very different, or if reads are a hundred times more. For a simple form with a list it is too much.
+
+## Event sourcing
+
+This is a different idea, and people often mix them up. Here you do not save the current state. You save **everything that happened**, and work out the state from that. A bank account works like this: the list of payments is the truth, and the balance is only a sum.
+
+@cells Two ways to save an account
+-- The normal way. You know the balance, but not how it came to be.
+balance: 700
+-- Event sourcing. The balance is the sum of the events. You can ask "what was it on Monday?"
+events: +1000+ −500! +200+
+balance: 700
+-- Is there a bug in your interest calculation? Fix it and play the events again.
+events: +1000+ −500! +200+ +10^
+balance: 710
+@end
+
+What it costs:
+
+- Old events stay forever, so your code must understand their old formats forever.
+- Millions of events are slow to add up. Save a **snapshot** now and then.
+- A mistake is corrected with a new event, not by changing an old one.
+
+Use it where the history itself has value: accounting, orders, audits.
+
+! You can use CQRS without event sourcing, and most teams do. Mention event sourcing only when the history is needed.
+
+> "This page is read far more than it changes, so I would keep a read model fed by events. It may be a second behind, and I will show the user their own change at once."
+
+Q: When is CQRS too much?
++ For a simple form that saves and lists a few records :: One model does both jobs well. Two would only add delay and code.
+- When reads are 100 times more than writes :: This is a good reason for it.
+- When one page needs data from many services :: This is a good reason too.
+
+Q: What is the source of truth in event sourcing?
++ The list of events :: State is worked out from it and can be rebuilt at any time.
+- The latest snapshot :: It is only there for speed. You could delete it.
+- The read model :: It is also built from the events.

@@ -1,0 +1,74 @@
+@topic Traffic Control
+@about Rate limiting, load balancing, backpressure and health checks.
+
+ID: token-bucket
+Q: How does a token bucket rate limiter work?
+A: A bucket holds up to **B** tokens and refills at **R** tokens per second. Each request takes a token; with none left it is rejected or delayed.
+A: It allows bursts up to B while holding the long-run average at R.
+A: Leaky bucket is similar but drains at a fixed rate, which smooths output instead of allowing bursts.
+
+ID: sliding-window
+Q: What is wrong with a fixed-window counter, and how do sliding windows fix it?
+A: At a window boundary a client can send a full quota at the end of one window and again at the start of the next, doubling the real rate.
+A: **Sliding log** stores each timestamp: exact but memory heavy. **Sliding window counter** weights the previous and current window counts: cheap and close enough.
+A: Choose by accuracy needed against memory and cost per request.
+
+ID: distributed-rate-limit
+Q: How do you rate limit across many app instances?
+A: Keep counters in a shared store such as Redis and update them **atomically** with a Lua script. INCR followed by EXPIRE as two commands is not atomic.
+A: To cut latency, count locally and sync in batches, accepting a small over-limit.
+A: Decide what happens when the limiter store is down: fail open (allow, risk overload) or fail closed (block, risk outage). Many choose fail open.
+
+ID: lb-algorithms
+Q: Which load balancing algorithms exist and when does each fit?
+A: **Round robin / weighted:** simple, good for similar requests. **Least connections:** better when request times vary.
+A: **Consistent hash** on a key keeps related requests on one node (cache affinity). **Power of two choices** picks two random nodes and takes the less loaded: simple and effective.
+A: Sticky sessions work but fight stateless design; prefer shared session state.
+
+ID: l4-vs-l7
+Q: Layer 4 vs layer 7 load balancers?
+A: **L4** routes by IP and port (TCP/UDP). Very fast, no knowledge of the request.
+A: **L7** understands HTTP: routes by path, host or header, terminates TLS, can retry and rewrite. More flexible, more CPU per request.
+A: A common setup is L4 at the edge spreading traffic over L7 proxies. gRPC needs L7 or client-side balancing, because L4 spreads connections, not requests.
+
+ID: backpressure
+Q: What is backpressure and load shedding?
+A: A system under overload should slow producers or reject work early, not queue without limit until it falls over.
+A: Use bounded queues, reject with 429 or 503 plus Retry-After, and drop low-priority traffic first.
+A: Unbounded queues only hide the problem; latency grows until every request times out.
+
+ID: health-checks
+Q: How do health checks differ, and how can they go wrong?
+A: **Liveness:** is the process stuck, so restart it? **Readiness:** can it take traffic now? A node warming up should be live but not ready.
+A: Passive checks watch real errors and eject bad nodes; active checks probe an endpoint.
+A: Do not let a health check depend on every downstream. One slow dependency can make the whole fleet look dead.
+
+ID: grpc-lb
+Q: Why does an L4 load balancer balance gRPC badly?
+A: gRPC uses long-lived HTTP/2 connections with many multiplexed requests, so L4 balancing spreads **connections**, not requests.
+A: One client can pin all its traffic to one backend.
+A: Use an L7 proxy that balances per request, or client-side load balancing with service discovery.
+
+ID: adaptive-concurrency
+Q: What is adaptive concurrency limiting and why beat a fixed rate limit?
+A: Instead of a fixed requests-per-second cap, the limiter watches latency and adjusts the allowed in-flight requests (AIMD style, like TCP).
+A: It adapts when a dependency slows down, protecting the service without a hand-tuned number.
+A: Pair with load shedding so rejected requests fail fast.
+
+ID: load-shedding-priority
+Q: How do you decide what to drop when overloaded?
+A: Shed by **priority**: keep critical traffic (checkout, playback) and drop batch or prefetch first.
+A: Reject early, before expensive work, with 503 and Retry-After.
+A: Practice the degraded path regularly; code paths never used often fail when needed.
+
+ID: outlier-ejection
+Q: How do load balancers handle a backend that is slow but passes health checks?
+A: Passive **outlier detection** ejects a host after consecutive errors or high latency, then re-admits it after a cooldown.
+A: Use slow-start so a new or recovered instance ramps up traffic gradually.
+A: Cap the ejected percentage so a global issue does not eject the whole fleet.
+
+ID: rate-limit-headers
+Q: What should a rate-limited API tell its clients?
+A: Return **429** with `Retry-After`, plus limit, remaining and reset headers so clients can self-throttle.
+A: Limit per key (user, tenant, IP) with different tiers; global limits protect the service, per-tenant limits protect neighbours.
+A: Clients should treat 429 as a signal to back off with jitter.

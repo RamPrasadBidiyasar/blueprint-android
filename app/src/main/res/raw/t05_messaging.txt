@@ -1,0 +1,80 @@
+@topic Messaging and Kafka
+@about Logs, queues, delivery guarantees and consumer behaviour.
+
+ID: kafka-model
+Q: Explain Kafka's model: topics, partitions, offsets and consumer groups.
+A: A **topic** is split into **partitions**, each an append-only log; every record has an **offset** within its partition.
+A: Ordering is guaranteed only **within a partition**, not across a topic.
+A: In a **consumer group** each partition is read by one consumer, so the partition count caps parallelism. Different groups read the same data independently.
+
+ID: delivery-semantics
+Q: At-most-once, at-least-once and exactly-once: what do they mean in practice?
+A: **At-most-once:** commit before processing; a crash loses messages. **At-least-once:** commit after processing; a crash causes duplicates.
+A: Inside Kafka, **exactly-once** means the idempotent producer plus transactions, with consumers on `read_committed`. Side effects outside Kafka still need an **idempotent consumer**.
+A: The practical default: at-least-once delivery plus idempotent handling (dedupe by message id).
+
+ID: partition-key
+Q: How do you choose a partition key, and what can go wrong?
+A: Use the entity whose events must stay in order (user id, order id). Same key always maps to the same partition.
+A: A skewed key (one huge customer) creates a **hot partition** and a slow consumer.
+A: Adding partitions later changes the key to partition mapping, and you cannot reduce partitions. Size generously up front.
+
+ID: consumer-lag
+Q: Consumer lag is growing. How do you diagnose and fix it?
+A: Lag is how far the consumer's offset is behind the latest offset. Find out whether it is one partition or all.
+A: **Fixes:** speed up processing (batching, parallel work, fewer blocking calls), add consumers up to the partition count, or add partitions.
+A: Look for slow downstream calls, long GC pauses and frequent rebalances before scaling out.
+
+ID: dlq-retry
+Q: How should a consumer handle a message that keeps failing?
+A: Do not block the partition on a **poison message**. Retry a few times with backoff, then move it to a **dead-letter queue** with the error attached.
+A: Use separate retry topics with delays so one bad record does not stall the rest.
+A: Alert on the dead-letter queue and keep a way to replay messages after the bug is fixed.
+
+ID: kafka-vs-rabbitmq
+Q: Kafka vs RabbitMQ: when do you choose each?
+A: **Kafka:** a durable, replayable log: high-volume streams, many independent consumers, reprocessing history.
+A: **RabbitMQ:** a broker with flexible routing and per-message acknowledgement: task queues and complex routing. It now also has replayable Streams, and Kafka is adding queue-style share groups, so the line is blurring.
+A: Pick on needs, and say what would make you regret each choice.
+
+ID: rebalance
+Q: What is a consumer group rebalance, why does it hurt, and what did KIP-848 change?
+A: When consumers join, leave or time out, partitions are reassigned. The classic protocol pauses the whole group while it syncs.
+A: **KIP-848** (GA in Kafka 4.0, opt in with `group.protocol=consumer`) moves coordination to the broker, so there is no group-wide barrier and only affected partitions move.
+A: Committing after processing prevents loss but allows **repeats**; commit in the revoke callback and keep handling idempotent.
+
+ID: kafka-durability-acks
+Q: Which settings make a Kafka write durable, and what do they cost?
+A: **acks=all** plus **min.insync.replicas=2** with replication factor 3: a write is acknowledged only after at least 2 in-sync replicas have it.
+A: Never enable unclean leader election if you cannot lose acknowledged data.
+A: Cost: higher latency, and writes fail (NotEnoughReplicas) when too few replicas are in sync.
+
+ID: kafka-isr
+Q: What is the ISR and what happens when a broker falls behind?
+A: The **in-sync replicas** are followers caught up with the leader within the lag limit.
+A: A slow follower is dropped from the ISR; if the ISR drops below min.insync.replicas, acks=all producers fail instead of risking data loss.
+A: Watch under-replicated partitions as the key broker health metric.
+
+ID: idempotent-producer
+Q: What does the idempotent producer prevent?
+A: Retries after a timeout can write the same record twice; with idempotence the broker uses producer id plus sequence numbers to drop duplicates per partition.
+A: It also preserves ordering across retries; it needs acks=all and is on by default in recent clients (check your version).
+A: It covers one producer session and one partition, not duplicates produced by your own app logic.
+
+ID: kafka-transactions
+Q: How does Kafka exactly-once work for consume-transform-produce, and what are its limits?
+A: The producer writes output records and the consumer offsets in **one transaction** (`sendOffsetsToTransaction`).
+A: Downstream consumers use **isolation.level=read_committed** to skip aborted data.
+A: It covers Kafka-to-Kafka only; a DB or HTTP side effect still needs idempotency.
+
+ID: compaction-vs-retention
+Q: Log compaction vs time/size retention in Kafka: when is each right?
+A: **Retention** deletes old segments by age or size; it fits event streams.
+A: **Compaction** keeps the latest record per key; it fits changelog and state topics (a table as a log).
+A: A null value (tombstone) deletes a key after compaction; compaction is not instant and does not give point-in-time history.
+
+ID: schema-compat
+Q: How do you evolve a message schema safely on Kafka?
+A: Use a schema registry with Avro or Protobuf and enforce a compatibility mode (backward, forward or full).
+A: Backward: new consumers read old data; add optional fields with defaults, and never repurpose or reuse a field number.
+A: Producers and consumers upgrade at different times, so the compatibility mode decides the safe upgrade order.

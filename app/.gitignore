@@ -1,0 +1,7 @@
+target/
+dist/
+*.apk
+*.pdf
+.idea/
+*.iml
+.DS_Store

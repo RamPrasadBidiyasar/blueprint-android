@@ -1,0 +1,276 @@
+@module Caching
+@about Keeping a copy close by, and all the ways that copy goes wrong.
+
+= cache-aside | Cache-aside: the default pattern | 5
+~ How a cache gets filled, where caches live, and what happens when one dies.
+cards: cache-aside, cache-layers
+
+? A product page is read 10,000 times a second and changes twice a day. Asking the database 10,000 times for the same answer is silly.
+
+A cache keeps a copy of the answer in memory. The usual way to use one is **cache-aside**: your app talks to both the cache and the database, and the cache knows nothing about the database.
+
+@flow A read with cache-aside
+app 1 0 Product service
+cache 0 1.5 Redis [db]
+db 2 1.5 PostgreSQL [db]
+step app>cache | The service asks the cache first: "Do you have product 42?"
+step cache>app! | **Miss.** The cache has nothing. This costs about a millisecond.
+step app>db | So the service reads the database, which takes around 20 ms.
+step app>cache cache+ | It puts the answer in the cache with an expiry time (a **TTL**), say 10 minutes.
+step app>cache cache+ | The next 10,000 readers get a **hit**. The database does not even know they came.
+@end
+
+Only things people ask for end up in the cache, so you do not waste memory.
+
+## The number that matters is the miss rate
+
+@try hitrate
+
+People are proud of a 98% hit rate. Look at it the other way: when 98% drops to 96%, the database load **doubles**.
+
+! A cache often starts as "just to make it faster" and quietly becomes something you cannot live without. If it restarts empty, all reads hit the database at once. Know whether your database can survive that. If not, limit the load and warm the cache up first.
+
+## Caches are everywhere
+
+| Where | Good for | The catch |
+| Browser | Images, scripts | You cannot reach in and delete it |
+| CDN | Anything public and static | Clearing it takes time |
+| In the app's memory | Tiny, very hot data | Every instance has its own copy |
+| Redis | Shared data, sessions | One network trip |
+
+Closer to the user is faster, and harder to correct.
+
+> "I will use cache-aside with a ten-minute TTL. If Redis goes down the database gets the full load, so I would also limit how many reads can go through at once."
+
+Q: The hit rate falls from 99% to 98%. What happens to database load?
++ It doubles :: Misses went from 1 in 100 to 2 in 100.
+- It goes up 1% :: Look at the misses, not the hits.
+- Nothing noticeable :: At high traffic, twice the reads is very noticeable.
+
+Q: In cache-aside, who loads the missing data from the database?
++ The application :: That is what "aside" means: the cache sits to the side and the app does the work.
+- The cache :: That pattern is called read-through.
+- The database pushes it :: The database does not know there is a cache.
+
+= cache-writes | Writing with a cache | 5
+~ Three ways to write, and why you delete instead of update.
+cards: write-patterns, invalidation
+
+? The price changes from 999 to 799. The database is right, but the cache still says 999. For how long is that acceptable?
+
+There is an old joke that cache invalidation is one of the two hard things in computing. The problem is simple to state: the same fact now lives in **two places**.
+
+@flow Three ways to write
+app 1 0 App
+wt 0 1 Cache [db]
+db 2 1 Database [db]
+step app>wt app>db | **Write-through:** write both together. Reads stay fresh, but every write is slower.
+step app>wt | **Write-behind:** write only the cache and answer at once. Very fast...
+step wt>db! wt! | ...the database gets it later. If the cache dies before that, the write is **lost**.
+step app>db | **Write-around:** write only the database. The cache fills when somebody reads. Good for data that is rarely read.
+@end
+
+## The everyday choice: update the database, delete the key
+
+With cache-aside, most teams do this on a write:
+
+1. Update the database.
+2. **Delete** the key from the cache.
+3. The next reader misses, and loads the new value.
+
+Why delete and not update? Because two writers can overlap.
+
+@seq Updating the cache goes wrong
+actor a Writer A
+actor c Cache
+actor b Writer B
+note a DB = 899 | Writer A sets the price to 899 in the database.
+note b DB = 799 | Then writer B sets it to 799. The database is right: 799.
+b>c set 799 | B updates the cache.
+a>c! set 899 | A was slow and updates the cache **last**. Now the cache says 899 and the database says 799, until the key expires.
+@end
+
+If both had **deleted** the key, the order would not matter.
+
+## Three ways to keep it honest
+
+- **TTL:** the copy dies by itself after some minutes. Always set one, even if you also do something smarter. It is your safety net.
+- **Delete on write:** fresh within milliseconds most of the time.
+- **Events:** the database publishes its changes, and every cache listens and drops its copy. Good when many services cache the same data.
+
+Or avoid the problem: put a version in the key, such as `price:42:v7`. A new version is a new key, and the old one simply fades away.
+
+> "On write I update the database and then delete the key. The TTL stays as a safety net, so any mistake heals itself in ten minutes."
+
+Q: Which pattern can lose a write you already confirmed to the user?
++ Write-behind :: The database is updated later. If the cache dies first, the write is gone.
+- Write-through :: Both are written before you answer.
+- Write-around :: The database is written directly.
+
+Q: Why delete the cached value on a write, and not update it?
++ Two writers can update the cache in the wrong order :: Deletes give the same result in any order. Updates do not.
+- Deleting is faster :: Both are about the same speed.
+- Redis cannot update a value :: It can. The problem is the race.
+
+= stale-race | When the cache is wrong, or empty on purpose | 5
+~ A rare race that keeps old data alive, and caching "not found".
+cards: stale-fill-race, negative-caching
+
+? You update the database, then delete the key. Every time, in that order. And still, once a week, one product shows an old price for hours.
+
+This is a favourite follow-up question, because it looks impossible. Step through it slowly.
+
+@seq The old value comes back
+actor r Reader
+actor c Cache
+actor d Database
+actor w Writer
+r>c get: miss | A reader asks for the price. The key is not in the cache.
+r>d read 999 | It reads the database and gets **999**. Then it pauses for a moment, perhaps for garbage collection.
+w>d write 799 | A writer sets the price to 799.
+w>c delete | The writer deletes the key, as it should. There is nothing to delete.
+r>c! set 999 | The reader wakes up and stores the old 999. The cache is now wrong, and **nobody will fix it** until the TTL runs out.
+@end
+
+It is rare, because a reader must pause exactly across a write. With thousands of writes a second, rare happens every day.
+
+## What to do about it
+
+- Keep a **TTL**. It decides how long the wrong value can live.
+- Store a **version** with the value, and only replace it with a newer one.
+- Delete **twice**: once now, and once more a second later. Crude, but it works.
+
+## Caching "nothing here"
+
+Now the opposite problem. Somebody asks for product 99999, which does not exist. That is a miss. The database is asked, finds nothing, and nothing is stored. So the next request does it all again.
+
+A bot that asks for a million made-up ids walks straight past your cache into the database.
+
+So cache the empty answer too. This is called **negative caching**.
+
+- Use a **short** TTL, perhaps 30 seconds.
+- When something is created, delete its "not found" entry. Otherwise a user creates a page and is told that it does not exist.
+
+> "There is still a small race where a slow reader puts an old value back. I accept it, because the TTL limits it to a few minutes. If that were not acceptable, I would compare versions."
+
+Q: In the race above, why does deleting the key not help?
++ The reader writes the old value after the delete :: The delete came too early. The stale value arrived later.
+- The delete failed :: It worked. There was just nothing in the cache yet.
+- The TTL was too long :: A long TTL makes the damage last longer, but it is not the cause.
+
+Q: A bot requests random product ids that do not exist. What protects the database?
++ Caching the "not found" answer for a short time, plus a rate limit :: Repeated ids stop at the cache, and the rate limit deals with endless new ids.
+- A longer TTL on products :: Those products do not exist, so they are never cached.
+- A bigger cache :: Size does not help if empty answers are never stored.
+
+= stampede-hot-keys | Stampedes and hot keys | 6
+~ When one popular key expires, or one key gets all the traffic.
+cards: cache-stampede, hot-key, local-vs-distributed-cache
+
+? The home page banner is cached for 60 seconds. Every 60 seconds, your database has a heart attack.
+
+The moment the key expires, every request that is running sees a miss, and all of them do the same slow query.
+
+@flow A cache stampede
+r 1 0 5,000 readers
+c 1 1 Cache [db]
+db 1 2 Database [db]
+step r>c c+ | All is well. 5,000 requests a second, all answered by the cache.
+step r>c! c! | The key **expires**. For the next 200 ms, every request is a miss.
+step r>c! c>db! db! | 1,000 identical queries hit the database together. It slows down, so the refill takes even longer, so more requests miss.
+step r>c c>db db+ | **The fix:** let one request rebuild the value. The others wait for it, or get the old value.
+@end
+
+## Three fixes, best used together
+
+- **Single-flight:** one request takes a lock and rebuilds. The others wait for its answer.
+- **Serve stale:** keep a soft expiry and a hard expiry. After the soft one, hand out the old value while one request refreshes it in the background.
+- **Jitter:** if you load 10,000 keys at once with a 10 minute TTL, they all die at once too. Use 10 minutes plus a random minute.
+
+## A different problem: the hot key
+
+Redis Cluster spreads **keys** over nodes. It cannot split one key. If a star's profile gets 200,000 reads a second, one node gets all of it, and the other nine sit idle. Adding nodes does not help.
+
+@cells Spreading one hot key
+-- One key lives on one node. Node 2 is on fire and the others are bored.
+Node 1: idle
+Node 2: star! star! star! star! star! star!
+Node 3: idle
+-- Copy the key under several names. Each reader picks one at random, and the load spreads out.
+Node 1: star#1+ star#1+
+Node 2: star#2+ star#2+
+Node 3: star#3+ star#3+
+@end
+
+## Two layers of cache
+
+The simplest fix for a hot key is a tiny cache **inside** each app server, with a TTL of one or two seconds. With 50 servers, 200,000 reads a second become about 50 reads a second on Redis.
+
+| | In the app | Redis |
+| Speed | Nanoseconds | About 0.5 ms |
+| Copies | One for each server, and they can differ | One, shared |
+| After a deploy | Starts empty | Still full |
+
+Most big systems use both.
+
+> "This key is very hot, so I will put a one-second in-process cache in front of Redis and use single-flight on a miss."
+
+Q: 10,000 keys were loaded together with the same TTL. What goes wrong, and what is the cheapest fix?
++ They expire together, so add random jitter to the TTL :: Spreading the expiry spreads the refill.
+- They use too much memory, so shorten the TTL :: That makes them expire together more often.
+- Nothing goes wrong, that is normal :: They will all miss in the same second.
+
+Q: One key gets 90% of the traffic and its Redis node is full. You add five nodes. What happens?
++ Nothing improves :: One key lives on one node. You need copies of the key, or a local cache.
+- The load spreads over the new nodes :: Keys spread out. One key does not.
+- The key is copied automatically :: Redis Cluster does not do that for you.
+
+= redis-memory | When Redis is full | 5
+~ Which key gets thrown out, and why one big key can freeze everything.
+cards: eviction, redis-noeviction, redis-big-keys
+
+? Friday night. Redis reaches its memory limit. Reads still work, but every write returns an error. What did you forget to set?
+
+Memory is limited, so a cache must know what to throw away. Redis calls this the **eviction policy**, and the default is `noeviction`: throw away nothing, and refuse new writes. That is right for a database and wrong for a cache.
+
+@cells Who gets thrown out?
+-- The cache holds four items and it is full. Now E arrives.
+Last used: A~1h B~1m C~5m D~2s
+Times used: A~900 B~2 C~40 D~1
+-- **LRU** (least recently used) removes A, because nobody touched it for an hour. But A is the most popular item overall.
+Last used: A~1h! B~1m C~5m D~2s
+Times used: A~900 B~2 C~40 D~1
+-- **LFU** (least frequently used) removes D, because it was used only once. But D is brand new, and may be the next big thing.
+Last used: A~1h B~1m C~5m D~2s
+Times used: A~900 B~2 C~40 D~1!
+@end
+
+Redis does not track this exactly, because that would cost memory. It looks at a few random keys and removes the worst one. Its LFU counter also fades over time, so an old star does not stay forever.
+
+| Policy | Use it when |
+| `allkeys-lru` | A safe default for a cache |
+| `allkeys-lfu` | A stable set of popular items |
+| `volatile-*` | Only some keys may go, and all of those have a TTL |
+| `noeviction` | Redis holds data that you cannot lose |
+
+! With a `volatile-*` policy and no TTLs on your keys, nothing can be removed. It behaves just like `noeviction`.
+
+## One slow command blocks everyone
+
+Redis runs commands on **one thread**, one after another. That is why it is simple and fast. It also means that a command that takes 300 ms makes **every** client wait 300 ms.
+
+- Never run `KEYS *` in production. Use `SCAN`, which works in small steps.
+- A set with 5 million members is a trap. Reading or deleting it takes long. Split it up, and delete with `UNLINK`, which frees memory in the background.
+- Leave some RAM free. Copying to replicas and saving to disk need memory too.
+
+> "Redis is only a cache here, so I will set `allkeys-lru` and a memory limit below the machine's RAM. Losing a key is fine, refusing writes is not."
+
+Q: Redis is used as a cache and starts refusing writes when it is full. What is the likely cause?
++ The policy is noeviction :: It never removes keys, so new data has no room.
+- The TTLs are too short :: Short TTLs would free memory.
+- There are too many clients :: That causes other errors, not a memory refusal.
+
+Q: Somebody runs KEYS * on a Redis with 50 million keys. What do other clients see?
++ Everything stops until it finishes :: Commands run one after another on a single thread.
+- Nothing, reads run in parallel :: Commands do not run in parallel in Redis.
+- Only writes are blocked :: Every command waits in the same line.
